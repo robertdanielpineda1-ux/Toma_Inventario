@@ -560,7 +560,7 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
 <script src="lib/xlsx.bundle.js" defer></script>
 <script>
 "use strict";
-const VERSION = "15.8";
+const VERSION = "15.8.1";
 // Modo servidor: la app se sirve desde el servidor central (config.js define TI_API). Sin él funciona como antes, solo local.
 try { if (typeof window.TI_API === "string") localStorage.setItem("TI_API", window.TI_API); else window.TI_API = localStorage.getItem("TI_API") || undefined; } catch (e) {}
 const SRV = typeof window.TI_API === "string" && location.protocol.startsWith("http");
@@ -2254,8 +2254,22 @@ async function pdfDiferencias() {
 /* ---------- Ajustes para Plade (CSV) ---------- */
 // Formato de carga de Plade: CODIGO;;;;; 6,00 ;;;;;;;;  (14 campos, sin encabezado, fin de línea CRLF)
 const cantPlade = q => " " + r3(q).toFixed(2).replace(".", ",") + " ";
+// Diferencia definitiva por producto: si está en el corte de auditoría y ya se recontó, manda el recuento
+// (recuento − stock del sistema al cierre); si no, la diferencia del conteo validada con el Movimiento.
+function filasDefinitivas() {
+  const a = AUD(), usa = !!(a && a.fin), rec = usa ? recuentosAud() : {};
+  let nAud = 0, pendAud = 0;
+  const rows = calcular().map(x => {
+    const ia = usa ? itemAud(x.k) : null, r = ia && rec[x.k];
+    if (ia && !r) pendAud++;
+    if (!r) return x;
+    nAud++; const d = difRecAud(ia, r);
+    return {...x, difConteo: x.dif, dif: d, est: d < 0 ? "FALTANTE" : d > 0 ? "SOBRANTE" : "OK", porAud: true};
+  });
+  return {rows, nAud, pendAud};
+}
 function lineasAjuste(tipo) {
-  const rows = calcular(), out = [], noInv = [], sinCod = [];
+  const {rows, nAud, pendAud} = filasDefinitivas(), out = [], noInv = [], sinCod = [];
   for (const x of rows) {
     let q = 0;
     if (tipo === "SALIDA" && (x.est === "FALTANTE" || ($("#ajNC").checked && x.est === "NO_CONTADO"))) q = -x.dif;
@@ -2266,7 +2280,7 @@ function lineasAjuste(tipo) {
     if (x.noInv) noInv.push(x);
     out.push({cod, q: r3(q), x});
   }
-  return {out, noInv, sinCod};
+  return {out, noInv, sinCod, nAud, pendAud};
 }
 function csvPlade(lineas) {
   return lineas.map(l => [l.cod.replace(/;/g, ""), "", "", "", "", cantPlade(l.q), "", "", "", "", "", "", "", ""].join(";")).join("\r\n") + "\r\n";
@@ -2288,7 +2302,9 @@ function renderAjustes() {
   $("#ajInfo").innerHTML = `Salida: <b>${sal.out.length}</b> códigos · ${u(sal)} und &nbsp;·&nbsp; Entrada: <b>${ent.out.length}</b> códigos · ${u(ent)} und` +
     (ent.noInv.length ? `<span class="w">⚠ ${ent.noInv.length} código(s) de la entrada no estaban en el Reporte de Inventario: verifica que existan en Plade.</span>` : "") +
     (sal.sinCod.length + ent.sinCod.length ? `<span class="w">⚠ ${sal.sinCod.length + ent.sinCod.length} producto(s) sin código se omitieron.</span>` : "") +
-    (S.cortes.length ? "" : `<span class="w">⚠ Aún no está validado con el Movimiento de Inventario: las diferencias son preliminares.</span>`);
+    (S.cortes.length ? "" : `<span class="w">⚠ Aún no está validado con el Movimiento de Inventario: las diferencias son preliminares.</span>`) +
+    (sal.nAud ? `<br>🔎 ${sal.nAud} producto(s) del corte de auditoría usan la <b>diferencia definitiva del recuento</b>.` : "") +
+    (sal.pendAud ? `<span class="w">⚠ ${sal.pendAud} producto(s) del corte de auditoría aún sin recontar: el ajuste usa su diferencia del conteo.</span>` : "");
   $("#btnAjSal").textContent = `⬇ SALIDA · ${sal.out.length} códigos`; $("#btnAjEnt").textContent = `⬇ ENTRADA · ${ent.out.length} códigos`;
   $("#btnWaSal").textContent = `📲 SALIDA (${sal.out.length})`; $("#btnWaEnt").textContent = `📲 ENTRADA (${ent.out.length})`;
 }
@@ -2298,6 +2314,8 @@ async function descargarAjuste(tipo) {
   const a = archivosAjuste().find(z => z.tipo === tipo);
   if (!a) return toast(`No hay ${tipo === "SALIDA" ? "faltantes" : "sobrantes"} para ajustar`);
   if (!S.cortes.length && !confirm("La toma aún no está validada con el Movimiento de Inventario: las diferencias son preliminares y el ajuste podría quedar mal.\n\n¿Generar el archivo de todas formas?")) return;
+  const pa = lineasAjuste("SALIDA").pendAud;
+  if (pa && !confirm(`Hay ${pa} producto(s) del corte de auditoría sin recontar: para ellos el ajuste usa la diferencia del conteo, sin verificar.\n\n¿Generar el archivo de todas formas?`)) return;
   descargar(a.blob, a.nombre); toast(`${a.nombre}: ${a.n} códigos`);
 }
 // Envío directo por WhatsApp (un toque): los CSV se generan al instante y se comparten de inmediato
@@ -2451,7 +2469,7 @@ $("#btnAudGen").onclick = async () => {
   S.meta.auditoria = {id: prev ? prev.id : Date.now(), t: Date.now(), por: USER ? USER.nombre : (S.meta.resp || ""), umbV, umbU, nc,
     inv: {t: S.inv.t, archivo: S.inv.archivo}, fin: true, finT: movimientosPorProducto().cubre, items: l.map(({fue, ...x}) => x)};
   if (SRV) SY.st.audCambio = true;
-  await DB.set("meta", S.meta); renderAuditoria(); toast(`Corte de auditoría generado: ${l.length} productos para revalidar`);
+  await DB.set("meta", S.meta); renderCierre(); toast(`Corte de auditoría generado: ${l.length} productos para revalidar`);
 };
 // Recuento (lo hace el gerente; también con la toma cerrada, porque no modifica el conteo original)
 let audFiltro = "PEND";
@@ -2555,7 +2573,7 @@ $("#btnAudUndo").onclick = deshacerAud;
 $("#btnAudLista").onclick = abrirRecuento;
 $("#audBuscar").addEventListener("input", pintarRecuento);
 $("#audBuscar").addEventListener("keydown", e => { if (e.key === "Enter") { e.preventDefault(); pintarRecuento(); const i = $("#audList input[data-k]"); if (i) i.focus(); } });
-$("#audCerrar").onclick = () => { $("#dlgAud").close(); renderAuditoria(); };
+$("#audCerrar").onclick = () => { $("#dlgAud").close(); renderCierre(); };
 // Reporte de auditoría
 function filasReporteAud() {
   const a = AUD(), rec = recuentosAud();
