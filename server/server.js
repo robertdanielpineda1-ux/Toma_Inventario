@@ -253,7 +253,7 @@ function tomaPublica(req, t) {
   const cond = req.perm.equipo ? "" : " AND u = ?", args = req.perm.equipo ? [t.id] : [t.id, req.user.u];
   const c = db.prepare(`SELECT COUNT(DISTINCT u) usuarios, COUNT(*) equipos, COALESCE(SUM(lect), 0) lect, MAX(act) act FROM conteos WHERE toma = ?${cond}`).get(...args);
   return { id: t.id, sede: t.sede, fecha: t.fecha, claves: J(t.claves) || [], creado: t.creado, creado_por: t.creado_por, act: Math.max(t.act || 0, c.act || 0),
-    meta: { cerrada: m.cerrada || null, historial: m.historial || [], tol: m.tol ?? null, ...auditoriaPara(req, t, m) }, meta_ver: t.meta_ver,
+    meta: { cerrada: m.cerrada || null, historial: m.historial || [], tol: m.tol ?? null, zonas: m.zonas || {}, ...auditoriaPara(req, t, m) }, meta_ver: t.meta_ver,
     inv_ver: t.inv_ver, inv_stock: stock, inv: r ? { archivo: r.archivo, t: r.t, n: r.n, empresa: r.empresa, ...(stock ? { unidades: r.unidades } : {}) } : null,
     cortes_ver: puedeCortes(req, t) ? t.cortes_ver : null, n_cortes: cortes.length,
     conteo: { usuarios: c.usuarios, equipos: c.equipos, lect: c.lect } };
@@ -377,6 +377,11 @@ function guardarMeta(req, res, t, nuevo, base, grant) {
     audit(req.user.u, m.cerrada ? "cerró toma" : "reabrió toma", t.id);
   }
   if (nuevo.tol != null && Number(nuevo.tol) > 0 && (puedeDif(req, t) || req.perm.cerrar)) m.tol = Number(nuevo.tol);
+  // Zona (depósito / piso de venta) asignada a las lecturas sin zona de cada teléfono ("usuario|equipo")
+  if (nuevo.zonas && typeof nuevo.zonas === "object" && (puedeDif(req, t) || req.perm.cerrar)) {
+    const z = {}; for (const [k, v] of Object.entries(nuevo.zonas).slice(0, 200)) if (v === "dep" || v === "piso") z[String(k).slice(0, 120)] = v;
+    if (JSON.stringify(z) !== JSON.stringify(m.zonas || {})) { m.zonas = z; audit(req.user.u, "asignó zonas", `${t.id}: ${JSON.stringify(z)}`); }
+  }
   // Corte de auditoría: lo genera quien ve resultados y existencias (administrador, auditor, gerente con la toma cerrada)
   if ("auditoria" in nuevo && puedeDif(req, t) && puedeStock(req, t) && (req.perm.exportar || req.perm.cerrar)) {
     const a = nuevo.auditoria;
@@ -448,26 +453,37 @@ api.get("/tomas/:id/consolidado", auth, need("equipo"), (req, res) => {
     for (const k in movs) movs[k].sort((a, b) => a.t - b.t); }
   const filas = db.prepare("SELECT c.u, c.device, c.data, c.lect, c.prod, c.unidades, c.act, COALESCE(us.nombre, c.u) nombre FROM conteos c LEFT JOIN users us ON us.u = c.u WHERE c.toma = ?").all(t.id);
   const contado = {}, por = {}, raw = {}, t1 = {}, t2 = {};
+  // Zonas: cada lectura es del depósito o del piso de venta (la suya, o la asignada a su teléfono)
+  const zonasDev = metaDe(t).zonas || {}, Z = {}; let tFinPiso = 0;
   const recuentos = {};   // recuentos de auditoría de todos los teléfonos (el más reciente por producto)
   const usuarios = filas.map(f => { const cnt = J(f.data) || { conteo: {}, log: [] };
     for (const [k, r] of Object.entries(cnt.recuento || {})) if (r && (!recuentos[k] || r.t > recuentos[k].t)) recuentos[k] = r;
     for (const k in cnt.conteo) { const q = Number(cnt.conteo[k]) || 0; contado[k] = r3((contado[k] || 0) + q); (por[k] = por[k] || {})[f.u] = r3((por[k][f.u] || 0) + q); }
     Object.assign(raw, cnt.raw || {});
-    for (const l of cnt.log) { if (!(l.k in t1) || l.t < t1[l.k]) t1[l.k] = l.t; if (!(l.k in t2) || l.t > t2[l.k]) t2[l.k] = l.t; }
+    for (const l of cnt.log) { if (!(l.k in t1) || l.t < t1[l.k]) t1[l.k] = l.t; if (!(l.k in t2) || l.t > t2[l.k]) t2[l.k] = l.t;
+      const z = l.z || zonasDev[f.u + "|" + f.device] || "nul", o = (Z[l.k] = Z[l.k] || {}), g = o[z] || (o[z] = { q: 0, t1: l.t, t2: l.t });
+      g.q = r3(g.q + (Number(l.q) || 0)); g.t1 = Math.min(g.t1, l.t); g.t2 = Math.max(g.t2, l.t); if (z === "piso") tFinPiso = Math.max(tFinPiso, l.t); }
     return { u: f.u, nombre: f.nombre, device: f.device, lect: f.lect, prod: f.prod, unidades: f.unidades, act: f.act }; });
   const out = [];
   for (const k of new Set([...Object.keys(items), ...Object.keys(contado)])) {
     const it = items[k], fue = k in contado;
     const x = { k, cod: it ? it.cod : "", bc: it ? it.bc : (raw[k] || k.replace(/^\?/, "")), desc: it ? it.desc : "SIN EXISTENCIA EN SISTEMA",
       contado: fue ? contado[k] : null, por: por[k] || {}, t1: t1[k] || null, t2: t2[k] || null, enInv: !!it };
+    const zz = Z[k] || {};
+    if (fue) { x.cDep = zz.dep ? zz.dep.q : 0; x.cPiso = zz.piso ? zz.piso.q : 0; x.cSin = zz.nul ? zz.nul.q : 0; }
+    // Hora contra la que se compara: la de su lectura en el piso; si solo se contó en depósito, el fin del conteo del piso
+    let ta = x.t1, tb = x.t2;
+    if (fue && !zz.nul && zz.piso) { ta = zz.piso.t1; tb = zz.piso.t2; x.base = "piso"; }
+    else if (fue && !zz.nul && zz.dep && tFinPiso) { ta = tb = tFinPiso; x.base = "fin"; x.soloDep = true; }
+    else if (fue) x.base = "lect";
     if (stock) { x.stock = it ? it.stock : 0; x.costo = it && it.costo != null ? it.costo : null; }
     if (dif && ult && ult.tipoRep === "mov" && it) {
       // Movimiento de Inventario: teórico = saldo a la hora de la lectura (inventario + movimientos posteriores a su hora)
       const mv = movs[k] || [], en = t => { let v = it.stock; for (const m of mv) { if (m.t <= t0) continue; if (m.t > t) break; v += m.q; } return r3(v); };
       x.final = en(cubre);
-      if (fue) { let lo = en(x.t1), hi = lo, v = lo;
-        for (const m of mv) if (m.t > Math.max(x.t1, t0) && m.t <= x.t2) { v = r3(v + m.q); lo = Math.min(lo, v); hi = Math.max(hi, v); }
-        x.tmin = lo; x.tmax = hi; x.pend = x.t2 > cubre; }
+      if (fue) { let lo = en(ta), hi = lo, v = lo;
+        for (const m of mv) if (m.t > Math.max(ta, t0) && m.t <= tb) { v = r3(v + m.q); lo = Math.min(lo, v); hi = Math.max(hi, v); }
+        x.tmin = lo; x.tmax = hi; x.tRef = tb; x.pend = tb > cubre; }
     } else if (dif && ult && ult.exist) x.final = it ? (k in ult.exist ? ult.exist[k] : it.stock) : 0;
     out.push(x);
   }

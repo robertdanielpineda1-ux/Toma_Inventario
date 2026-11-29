@@ -345,7 +345,7 @@ $("#volver").onclick = () => ver("tomas");
 let D = null, FILTRO = "CONT";
 const ESTADO = {OK: ["Cuadra", "ok"], FALTANTE: ["Faltante", "bad"], SOBRANTE: ["Sobrante", "sob"], NO_CONTADO: ["No contado", "warn"], SIN_EXISTENCIA: ["Sin existencia", ""], NOINV: ["No está en inventario", "sob"], CONTADO: ["Contado", ""]};
 function evaluar(x, d) {
-  // Igual que la app. Con Movimiento de Inventario: teórico = saldo a la hora de la lectura (tmin–tmax si hubo movimientos mientras se contaba).
+  // Igual que la app. Con Movimiento de Inventario: teórico = saldo a la hora de la lectura en el piso de venta (el servidor ya lo calcula por zona).
   // Con Items Facturados (formato anterior): rango entre la existencia final y la inicial.
   if (!d.stock) { x.est = x.contado != null ? "CONTADO" : "NO_CONTADO"; x.dif = null; return x; }
   const s0 = x.stock || 0, fin = x.final != null ? x.final : s0;
@@ -390,7 +390,7 @@ async function cargarToma(silencioso) {
     : D.corte && D.corte.conExist ? "Diferencias estimadas con el Items Facturados (formato anterior): el teórico va de la existencia final a la inicial. Para el cálculo exacto por hora de lectura, carga el Movimiento de Inventario en la app."
     : "⚠ Diferencias <b>preliminares</b> contra el Reporte de Inventario inicial: aún no se cargó el Movimiento de Inventario, así que lo vendido durante la toma aparece como faltante.";
   $("#dUsr").innerHTML = D.usuarios.length ? D.usuarios.sort((a, b) => b.act - a.act).map(u => `<tr><td><b>${esc(u.nombre)}</b> <span class="mut">${esc(u.u)}</span></td>
-      <td class="hide-m mut">${esc(u.device.slice(0, 8))}</td><td class="n">${fmt(u.lect)}</td><td class="n">${fmt(u.prod)}</td><td class="n">${fmt(u.unidades)}</td><td>${hace(u.act)}</td>
+      <td class="hide-m mut">#${esc(u.device.replace(/[^a-z0-9]/gi, "").slice(0, 4).toUpperCase())}</td><td class="n">${fmt(u.lect)}</td><td class="n">${fmt(u.prod)}</td><td class="n">${fmt(u.unidades)}</td><td>${hace(u.act)}</td>
       <td>${puede("cerrar") ? `<button class="btn danger sm" data-u="${esc(u.u)}" data-d="${esc(u.device)}" title="Descartar este conteo">✕</button>` : ""}</td></tr>`).join("")
     : `<tr><td colspan="7" class="mut">Nadie ha subido conteos todavía. Los teléfonos suben su conteo solos cuando tienen conexión.</td></tr>`;
   $("#dUsr").querySelectorAll("button[data-u]").forEach(b => b.onclick = async () => {
@@ -471,10 +471,10 @@ function cargarXLSX() { return window.XLSX ? Promise.resolve() : new Promise((re
 $("#dExcel").onclick = async () => {
   try { await cargarXLSX(); } catch (e) { return toast(e.message); }
   const us = [...new Set(D.usuarios.map(u => u.u))], nom = Object.fromEntries(D.usuarios.map(u => [u.u, u.nombre])), conFinal = D.stock && D.corte && D.corte.conExist, mov = conFinal && D.corte.mov;
-  const head = ["Código", "Código de barras", "Descripción", ...(D.stock ? ["Existencia sistema", ...(mov ? ["Vendido que afecta", "Teórico al contar"] : conFinal ? ["Existencia final"] : []), "Costo"] : []), "Contado",
-    ...(D.stock ? ["Diferencia", "Valor diferencia", "Estado"] : []), "Primera lectura", "Última lectura", ...us.map(u => "Contado por " + nom[u])];
-  const filas = D.filas.filter(x => x.est !== "SIN_EXISTENCIA").map(x => [x.cod, x.bc, x.desc, ...(D.stock ? [x.stock, ...(mov ? [x.vend || "", x.teo || ""] : conFinal ? [x.final] : []), x.costo] : []), x.contado ?? "",
-    ...(D.stock ? [x.dif ?? "", x.valor ?? "", ESTADO[x.est][0]] : []), x.t1 ? new Date(x.t1) : "", x.t2 ? new Date(x.t2) : "", ...us.map(u => x.por[u] ?? "")]);
+  const head = ["Código", "Código de barras", "Descripción", ...(D.stock ? ["Existencia sistema", ...(mov ? ["Vendido que afecta", "Teórico al contar"] : conFinal ? ["Existencia final"] : []), "Costo"] : []), "Contado", "Contado depósito", "Contado piso",
+    ...(D.stock ? ["Diferencia", "Valor diferencia", "Estado"] : []), "Primera lectura", "Última lectura", ...(mov ? ["Hora del teórico"] : []), ...us.map(u => "Contado por " + nom[u])];
+  const filas = D.filas.filter(x => x.est !== "SIN_EXISTENCIA").map(x => [x.cod, x.bc, x.desc, ...(D.stock ? [x.stock, ...(mov ? [x.vend || "", x.teo || ""] : conFinal ? [x.final] : []), x.costo] : []), x.contado ?? "", x.cDep || x.cPiso ? x.cDep : "", x.cDep || x.cPiso ? x.cPiso : "",
+    ...(D.stock ? [x.dif ?? "", x.valor ?? "", ESTADO[x.est][0] + (x.soloDep ? " · solo en depósito" : "")] : []), x.t1 ? new Date(x.t1) : "", x.t2 ? new Date(x.t2) : "", ...(mov ? [x.tRef ? new Date(x.tRef) : ""] : []), ...us.map(u => x.por[u] ?? "")]);
   const X = window.XLSX, wb = X.utils.book_new(), ws = X.utils.aoa_to_sheet([head, ...filas], {cellDates: true});
   ws["!cols"] = head.map((h, i) => ({wch: i === 2 ? 46 : Math.max(11, h.length + 2)}));
   X.utils.book_append_sheet(wb, ws, "Consolidado");

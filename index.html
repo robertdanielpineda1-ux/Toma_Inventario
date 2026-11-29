@@ -47,6 +47,7 @@ ol.steps{margin:0;padding-left:20px;font-size:13px;color:var(--mut)}ol.steps li{
 .qty label{font-size:13px;color:var(--mut);display:flex;align-items:center;gap:4px}
 #last{transition:background .25s}
 #last.flash-ok{background:#d8f3de}#last.flash-bad{background:#fde0e0}
+#zonaCard.flash-bad{background:#fde0e0;transition:background .3s}
 #last .desc{font-size:17px;font-weight:600;min-height:22px}
 #last .big{font-size:44px;font-weight:800;color:var(--pri);line-height:1}
 #last .tag{display:inline-block;font-size:11px;font-weight:700;padding:2px 7px;border-radius:5px;background:#fde0e0;color:var(--bad)}
@@ -250,6 +251,11 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
 <section id="tab-escanear" hidden>
   <div class="warnbox" id="scanWarn" hidden></div>
 
+  <div class="card" id="zonaCard">
+    <div class="mut" style="margin-bottom:6px"><b style="color:var(--tx)">¿Dónde cuenta este teléfono?</b> <span id="zonaInfo"></span></div>
+    <div class="grid2"><button class="btn sec" id="zDep" data-z="dep">📦 Depósito</button><button class="btn sec" id="zPiso" data-z="piso">🛒 Piso de venta</button></div>
+  </div>
+
   <div class="card">
     <div class="scanbar">
       <input type="text" id="scan" inputmode="none" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Escanee código…">
@@ -330,6 +336,12 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
     <h3>Estado de la toma</h3>
     <div id="estToma" class="status"></div>
     <button class="btn block" id="btnCerrarToma">🔒 Cerrar toma</button>
+  </div>
+
+  <div class="card" id="cardZonas" hidden style="border:2px solid #a86500">
+    <h3>Zona de las lecturas anteriores</h3>
+    <div class="mut">Estos teléfonos tienen lecturas <b>sin zona</b> (hechas antes de esta versión). Indica dónde contó cada uno para que el teórico se calcule a la hora del piso de venta. Para saber cuál es cuál, el código (#…) aparece en cada teléfono en <b>Escanear</b>, arriba; también te guían la hora y los productos que contó. Si un teléfono contó en los dos lugares, déjalo sin asignar.</div>
+    <div id="zonasLista" style="margin-top:8px"></div>
   </div>
 
   <div class="card">
@@ -415,7 +427,9 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
       <b>Cómo se calcula:</b> con el <b>Movimiento de Inventario</b>, el teórico de cada producto es su saldo a la <b>hora de la lectura</b>:
       existencia del Reporte de Inventario + movimientos (ventas, entradas, devoluciones) ocurridos entre la hora del inventario y la hora en que se contó.
       Ej.: inventario 8:00 = 10 · se cuenta a las 9:00 = 10 · se vende 1 a las 10:30 → teórico a las 9:00 = 10 → <b>cuadra</b> (la venta posterior no cuenta).<br>
-      Si un producto se contó en varias lecturas y hubo movimientos entre la primera y la última, el teórico es el rango de saldos en ese lapso y la diferencia es la mínima comprobada.<br>
+      <b>Depósito y piso de venta:</b> el contado es depósito + piso, y el teórico es el saldo a la hora en que se contó en el <b>piso</b> (de ahí salen las ventas; lo del depósito no se movió).
+      Si un producto solo se contó en el depósito, se usa el saldo al <b>terminar el conteo del piso</b> (lo vendido del piso antes de llegar a él no es faltante) y se marca <b>"solo en depósito"</b> para revisar: debería estar también en el piso.<br>
+      Lecturas sin zona: si hubo movimientos entre la primera y la última lectura, el teórico es el rango de saldos en ese lapso y la diferencia es la mínima comprobada.<br>
       <b>Vend.</b> = solo lo vendido que <b>afecta</b> al producto: lo que salió antes de contarlo (o mientras se contaba). Lo vendido después de contarlo no se muestra porque no cambia el resultado. Productos contados después del último movimiento cargado quedan "sin validar" hasta cargar un reporte más reciente.</div>
   </div>
 </section>
@@ -543,7 +557,7 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
 <script src="lib/xlsx.bundle.js" defer></script>
 <script>
 "use strict";
-const VERSION = "15.7";
+const VERSION = "15.8";
 // Modo servidor: la app se sirve desde el servidor central (config.js define TI_API). Sin él funciona como antes, solo local.
 try { if (typeof window.TI_API === "string") localStorage.setItem("TI_API", window.TI_API); else window.TI_API = localStorage.getItem("TI_API") || undefined; } catch (e) {}
 const SRV = typeof window.TI_API === "string" && location.protocol.startsWith("http");
@@ -843,6 +857,12 @@ function movimientosPorProducto() {
   for (const k in por) por[k].sort((a, b) => a.t - b.t);
   MOVCACHE = {clave, v: {por, cubre, hay: reps.length > 0}}; return MOVCACHE.v;
 }
+// Zonas: cada lectura es del depósito o del piso de venta. Las ventas salen del piso, así que el teórico de un
+// producto es su saldo a la hora en que se contó en el piso (lo del depósito no se movió mientras tanto).
+const ZONAS = {dep: "Depósito", piso: "Piso de venta"};
+const miDev = () => (USER ? USER.u : "") + "|" + (SY.device || "local");
+const codTel = dv => "#" + String(dv || "").split("|").pop().replace(/[^a-z0-9]/gi, "").slice(0, 4).toUpperCase();
+const zonaDe = l => l.z || (S.meta.zonas || {})[l.dv || miDev()] || null;
 // Saldo teórico de un producto en un instante: existencia del Reporte de Inventario + movimientos posteriores hasta ese instante
 function teoricoEn(s0, lista, t) {
   let v = s0; const t0 = S.inv.t;
@@ -1053,6 +1073,7 @@ $("#dlgNoEnc").addEventListener("cancel", () => { neCtx = null; setTimeout(() =>
 // Modo de conteo: +1 (o la cantidad indicada) por lectura, o escribir la cantidad
 const modoManual = () => $("#modoManual").checked;
 function contar(k, bc, origen, despues) {
+  if (!zonaOk()) return;
   if (modoManual()) return abrirCantidad(k, bc, origen, despues);
   registrarClave(k, bc, qty(), origen); if (despues) despues();
 }
@@ -1139,12 +1160,35 @@ $("#modoManual").onchange = () => { aplicarModo(); scanIn.focus(); };
 try { $("#modoManual").checked = localStorage.getItem("modoManual") === "1"; } catch (e) {}
 aplicarModo();
 
+// Antes de contar hay que indicar la zona de este teléfono
+function zonaOk() {
+  if (S.cnt.zona) return true;
+  feedback(false); toast("Primero indica dónde cuenta este teléfono: 📦 Depósito o 🛒 Piso de venta");
+  const zc = $("#zonaCard"); zc.scrollIntoView({behavior: "smooth", block: "center"}); zc.classList.remove("flash-bad"); void zc.offsetWidth; zc.classList.add("flash-bad");
+  setTimeout(() => zc.classList.remove("flash-bad"), 1200);
+  return false;
+}
+function elegirZona(z) {
+  if (bloqueada()) return;
+  const c = S.cnt; if (c.zona === z) return;
+  const sin = c.log.filter(l => !l.z);
+  c.zona = z;
+  if (sin.length && confirm(`Este teléfono ya tiene ${sin.length.toLocaleString("es-VE")} lecturas sin zona.\n\n¿Todas se contaron en ${ZONAS[z].toUpperCase()}?\n\nAceptar: se marcan como ${ZONAS[z]}.\nCancelar: quedan sin zona (se pueden asignar luego en Cierre).`))
+    for (const l of sin) l.z = z;
+  saveCount(true); renderScan(); if (!$("#tab-cierre").hidden) renderCierre();
+  toast(`Zona: ${ZONAS[z]}. Las lecturas nuevas se marcan así.`); scanIn.focus();
+}
+$("#zDep").onclick = () => elegirZona("dep");
+$("#zPiso").onclick = () => elegirZona("piso");
 function registrarClave(k, bcLeido, q, origen, t) {
   if (cerrada()) { if (t == null) bloqueada(); return; }
+  if (t == null && !zonaOk()) return;
   const c = S.cnt, silencioso = t != null;
   c.conteo[k] = r3((c.conteo[k] || 0) + q);
   if (!item(k)) c.raw[k] = cellStr(bcLeido);
-  c.log.push({id: ++c.seq, t: t || Date.now(), k, bc: cellStr(bcLeido), q, o: origen || "", us: USER ? USER.u : ""});
+  const lec = {id: ++c.seq, t: t || Date.now(), k, bc: cellStr(bcLeido), q, o: origen || "", us: USER ? USER.u : ""};
+  if (c.zona) lec.z = c.zona;
+  c.log.push(lec);
   if (silencioso) return;
   saveCount(); feedback(!!item(k));
   if (!modoManual() && !$("#qLock").checked) $("#qty").value = 1;
@@ -1162,7 +1206,10 @@ function feedback(ok) {
 }
 function renderScan() {
   if (pintarModoAud()) return;
-  const c = S.cnt, k = c.last, falta = cerrada() ? `🔒 Toma cerrada el ${fechaHora(S.meta.cerrada.t)}: solo consulta. Para seguir contando, reábrela con contraseña desde Cierre.` : listoParaContar();
+  const c = S.cnt, k = c.last, falta = cerrada() ? `🔒 Toma cerrada el ${fechaHora(S.meta.cerrada.t)}: solo consulta. Para seguir contando, reábrela con contraseña desde Cierre.`
+    : listoParaContar() || (c.zona ? "" : "Indica dónde cuenta este teléfono (📦 Depósito o 🛒 Piso de venta) antes de escanear.");
+  $("#zDep").className = "btn " + (c.zona === "dep" ? "" : "sec"); $("#zPiso").className = "btn " + (c.zona === "piso" ? "" : "sec");
+  $("#zonaInfo").textContent = (c.zona ? `Las lecturas nuevas se marcan como ${ZONAS[c.zona]}.` : "Elige una opción para empezar.") + (SRV ? ` · Código de este teléfono: ${codTel(miDev())}` : "");
   $("#scanWarn").hidden = !falta; $("#scanWarn").textContent = falta; $("#scanWarn").className = cerrada() ? "lockbanner" : "warnbox";
   if (k) { const it = item(k);
     $("#lDesc").innerHTML = it ? esc(it.desc || "(sin descripción)") : `<span class="tag">SIN EXISTENCIA EN SISTEMA · se marcará sobrante</span>`;
@@ -1175,7 +1222,7 @@ function renderScan() {
   $("#kLect").textContent = c.log.length.toLocaleString("es-VE");
   const rec = c.log.slice(-40).reverse();
   $("#logList").innerHTML = rec.length ? rec.map(l => { const it = item(l.k);
-    return `<li class="${it ? "" : "unk"}"><div class="g"><div>${esc(it ? (it.desc || it.cod) : "Sin existencia en sistema: " + l.bc)}</div><small>${hora(l.t)} · ${esc(l.bc)} · ${esc(l.o)}</small></div><span class="q">${l.q >= 0 ? "+" : ""}${fmt(l.q)}</span><button data-id="${l.id}">✕</button></li>`; }).join("")
+    return `<li class="${it ? "" : "unk"}"><div class="g"><div>${esc(it ? (it.desc || it.cod) : "Sin existencia en sistema: " + l.bc)}</div><small>${hora(l.t)} · ${esc(l.bc)} · ${esc(l.o)}${zonaDe(l) ? " · " + (zonaDe(l) === "dep" ? "📦" : "🛒") : " · sin zona"}</small></div><span class="q">${l.q >= 0 ? "+" : ""}${fmt(l.q)}</span><button data-id="${l.id}">✕</button></li>`; }).join("")
     : `<li class="mut">Aún no hay lecturas</li>`;
   $("#logList").querySelectorAll("button").forEach(b => b.onclick = () => borrarLectura(+b.dataset.id));
 }
@@ -1594,8 +1641,10 @@ function calcular() {
 // el teórico es el rango de saldos en esa ventana y la diferencia es la mínima comprobada.
 function calcularPorMovimientos() {
   const c = CN(), items = S.inv.items, {por, cubre} = movimientosPorProducto(), t0 = S.inv.t;
-  const t1 = {}, t2 = {};
-  for (const l of c.log) { if (!(l.k in t1) || l.t < t1[l.k]) t1[l.k] = l.t; if (!(l.k in t2) || l.t > t2[l.k]) t2[l.k] = l.t; }
+  const t1 = {}, t2 = {}, Z = {}; let tFinPiso = 0;
+  for (const l of c.log) { if (!(l.k in t1) || l.t < t1[l.k]) t1[l.k] = l.t; if (!(l.k in t2) || l.t > t2[l.k]) t2[l.k] = l.t;
+    const z = zonaDe(l) || "nul", o = (Z[l.k] = Z[l.k] || {}), g = o[z] || (o[z] = {q: 0, t1: l.t, t2: l.t});
+    g.q = r3(g.q + l.q); g.t1 = Math.min(g.t1, l.t); g.t2 = Math.max(g.t2, l.t); if (z === "piso") tFinPiso = Math.max(tFinPiso, l.t); }
   const out = [];
   for (const k of new Set([...Object.keys(items), ...Object.keys(c.conteo)])) {
     const it = items[k], contado = c.conteo[k] || 0, fue = k in c.conteo, mv = por[k] || [];
@@ -1612,7 +1661,15 @@ function calcularPorMovimientos() {
         x.teoMin = x.teoMax = sFin;
         if (sFin > 0) { x.est = "NO_CONTADO"; x.dif = -sFin; } else x.est = "SIN_EXISTENCIA";
       } else {
-        const a = x.t1, b = x.t2, enVentana = mv.filter(m => m.t > Math.max(a, t0) && m.t <= b);
+        // Hora del teórico: la de su lectura en el piso de venta (de donde salen las ventas).
+        // Si solo se contó en el depósito: el fin del conteo del piso. Con lecturas sin zona: entre su primera y última lectura.
+        const zz = Z[k] || {}; let a = x.t1, b = x.t2;
+        x.cDep = zz.dep ? zz.dep.q : 0; x.cPiso = zz.piso ? zz.piso.q : 0; x.cSin = zz.nul ? zz.nul.q : 0;
+        if (!zz.nul && zz.piso) { a = zz.piso.t1; b = zz.piso.t2; x.base = "piso"; }
+        else if (!zz.nul && zz.dep && tFinPiso) { a = b = tFinPiso; x.base = "fin"; x.soloDep = true; }
+        else x.base = "lect";
+        x.tRef = b;
+        const enVentana = mv.filter(m => m.t > Math.max(a, t0) && m.t <= b);
         let lo = teoricoEn(x.s0, mv, a), hi = lo, v = lo;
         for (const m of enVentana) { v = r3(v + m.q); lo = Math.min(lo, v); hi = Math.max(hi, v); }
         x.teoMin = lo; x.teoMax = hi; x.nMov = enVentana.length;
@@ -1728,8 +1785,30 @@ async function cerrarOReabrir() {
 }
 $("#btnCerrarToma").onclick = cerrarOReabrir;
 function renderTodo() { renderProceso(); renderScan(); if (!$("#tab-cierre").hidden) renderCierre(); }
+// Asignar zona (depósito / piso) a las lecturas sin zona de cada teléfono
+function renderZonas() {
+  const card = $("#cardZonas"), C = CN(), mio = miDev(), dev = {};
+  for (const l of C.log) { if (l.z) continue; const dv = l.dv || mio, d = dev[dv] || (dev[dv] = {n: 0, t1: l.t, t2: l.t});
+    d.n++; d.t1 = Math.min(d.t1, l.t); d.t2 = Math.max(d.t2, l.t); (d.ej = d.ej || new Set()).add(l.k); }
+  const ks = Object.keys(dev).sort((a, b) => dev[a].t1 - dev[b].t1);
+  card.hidden = !ks.length || !(verDif() || puede("cerrar"));
+  if (card.hidden) return;
+  const zs = S.meta.zonas || {}, eq = SRV && SY.st.equipo || [], nombre = u => (eq.find(e => e.u === u) || {}).nombre || u || "Este teléfono", bloq = cerrada();
+  $("#zonasLista").innerHTML = ks.map((dv, i) => { const d = dev[dv], z = zs[dv];
+    return `<div style="padding:8px 0;border-top:1px solid var(--br)"><b>Teléfono ${codTel(dv)}${dv === mio ? " (este teléfono)" : ""}</b> · ${esc(nombre(dv.split("|")[0]))}
+      <br><small class="mut">${d.n.toLocaleString("es-VE")} lecturas sin zona · de ${hora(d.t1)} a ${hora(d.t2)}${z ? ` · asignado: <b>${ZONAS[z]}</b>` : ""}
+      <br>Contó, por ejemplo: ${esc([...d.ej].slice(-4).map(k => { const it = item(k); return it ? it.desc : k; }).join(" · "))}</small>
+      <div class="grid2" style="margin-top:6px">${["dep", "piso"].map(v => `<button class="btn ${z === v ? "" : "sec"}" data-dv="${esc(dv)}" data-z="${v}" ${bloq ? "disabled" : ""}>${v === "dep" ? "📦 Depósito" : "🛒 Piso de venta"}</button>`).join("")}</div></div>`; }).join("");
+  $("#zonasLista").querySelectorAll("button").forEach(b => b.onclick = async () => {
+    if (bloqueada()) return;
+    const zn = {...(S.meta.zonas || {})}, {dv, z} = b.dataset;
+    if (zn[dv] === z) delete zn[dv]; else zn[dv] = z;
+    S.meta.zonas = zn; await DB.set("meta", S.meta); renderCierre();
+    toast(zn[dv] ? `Lecturas sin zona de ese teléfono: ${ZONAS[zn[dv]]}` : "Asignación quitada");
+  });
+}
 function renderCierre() {
-  renderCortes(); renderEstado(); renderAuditoria();
+  renderCortes(); renderEstado(); renderAuditoria(); renderZonas();
   if (!verDif()) return;
   if (!S.inv) { $("#sum").innerHTML = `<div style="grid-column:1/-1" class="mut">Carga el Reporte de Inventario para ver resultados.</div>`;
     $("#tbody").innerHTML = ""; $("#chips").innerHTML = ""; $("#tblInfo").textContent = ""; $("#pendWarn").hidden = true; return; }
@@ -1764,6 +1843,8 @@ function renderCierre() {
   if (it) it.disabled = cerrada();
   if (it) it.onchange = () => { const v = parseNum(it.value); if (!(v > 0)) return toast("Indica un porcentaje mayor que 0"); S.meta.tol = v; DB.set("meta", S.meta); renderCierre(); };
   const ch = [["CONT","Contados"],["DIF","Con diferencia"],["FALTANTE","Faltantes"],["SOBRANTE","Sobrantes"],["NO_CONTADO","No contados"],["NOINV","Sin existencia en sistema"],["OK","Cuadran"],["PEND","Sin validar"],["ALL","Todos"]];
+  if (filas.some(x => x.soloDep)) ch.splice(ch.length - 1, 0, ["SOLODEP", "Solo en depósito"]);
+  if (filas.some(x => x.cSin > 0) && filas.some(x => x.cDep || x.cPiso)) ch.splice(ch.length - 1, 0, ["SINZONA", "Sin zona"]);
   $("#chips").innerHTML = ch.map(([k, l]) => `<button data-f="${k}" class="${filtro === k ? "on" : ""}">${l}</button>`).join("");
   $("#chips").querySelectorAll("button").forEach(b => b.onclick = () => { filtro = b.dataset.f; renderCierre(); });
   renderTabla();
@@ -1773,14 +1854,14 @@ const rango = x => x.teoMin == null ? "—" : x.teoMin === x.teoMax ? fmt(x.teoM
 function renderTabla() {
   const q = normH($("#fSearch").value).split(" ").filter(Boolean);
   const F = {ALL: x => x.est !== "SIN_EXISTENCIA", CONT: x => x.contado !== 0 || x.t1 != null, DIF: x => ["FALTANTE","SOBRANTE","NO_REGISTRADO"].includes(x.est),
-             OK: x => x.est === "OK" || x.est === "OK_VENTA", PEND: x => x.pend, NOINV: x => x.noInv || (x.s0 === 0 && x.contado > 0)};
+             OK: x => x.est === "OK" || x.est === "OK_VENTA", PEND: x => x.pend, SOLODEP: x => x.soloDep, SINZONA: x => x.cSin > 0, NOINV: x => x.noInv || (x.s0 === 0 && x.contado > 0)};
   let v = filas.filter(F[filtro] || (x => x.est === filtro));
   if (q.length) v = v.filter(x => { const h = normH(x.desc + " " + x.bc + " " + x.cod); return q.every(w => h.includes(w)); });
   v.sort((a, b) => Math.abs(b.dif || 0) - Math.abs(a.dif || 0) || String(a.desc).localeCompare(b.desc));
   const LIM = 300;
   $("#tblInfo").textContent = v.length > LIM ? `Mostrando ${LIM} de ${v.length.toLocaleString("es-VE")} (el Excel trae todos)` : `${v.length.toLocaleString("es-VE")} productos`;
   $("#tbody").innerHTML = v.slice(0, LIM).map(x => `<tr data-k="${esc(x.k)}">
-    <td><div>${esc(x.desc)}</div><small>${esc(x.bc || x.cod)}${x.t2 ? " · " + hora(x.t2) : ""}</small><br><span class="est ${x.est}">${ESTADOS[x.est]}</span>${x.noInv || x.s0 === 0 ? ` <span class="est NO_REGISTRADO">sin existencia en sistema</span>` : ""}${x.pend ? ` <span class="est PEND">sin validar</span>` : ""}</td>
+    <td><div>${esc(x.desc)}</div><small>${esc(x.bc || x.cod)}${x.tRef ? " · teórico " + hora(x.tRef) : x.t2 ? " · " + hora(x.t2) : ""}${x.cDep || x.cPiso ? ` · 📦 ${fmt(x.cDep)} + 🛒 ${fmt(x.cPiso)}${x.cSin ? ` + ${fmt(x.cSin)} sin zona` : ""}` : ""}</small><br><span class="est ${x.est}">${ESTADOS[x.est]}</span>${x.soloDep ? ` <span class="est PEND">solo en depósito</span>` : ""}${x.noInv || x.s0 === 0 ? ` <span class="est NO_REGISTRADO">sin existencia en sistema</span>` : ""}${x.pend ? ` <span class="est PEND">sin validar</span>` : ""}</td>
     <td>${fmt(x.s0)}</td><td>${x.vTotal ? fmt(x.vTotal) : ""}</td><td>${rango(x)}</td>
     <td><b>${fmt(x.contado)}</b></td><td class="${x.dif < 0 ? "neg" : x.dif > 0 ? "pos" : "zero"}">${x.dif > 0 ? "+" : ""}${fmt(x.dif)}</td></tr>`).join("");
   // tocar una fila abre su ficha en Consultar (para revisar, recontar o quitar del conteo)
@@ -1844,11 +1925,13 @@ const COLS_RES = [
   {h: "Código", w: 16}, {h: "Código de barras", w: 16}, {h: "Descripción", w: 46, wrap: true},
   {h: "Inventario inicial", w: 11, fmt: FMT.und}, {h: "Vendido antes del conteo", w: 11, fmt: FMT.und}, {h: "Vendido durante el conteo", w: 11, fmt: FMT.und},
   {h: "Vendido que afecta (total)", w: 11, fmt: FMT.und}, {h: "Teórico mín.", w: 10, fmt: FMT.und}, {h: "Teórico máx.", w: 10, fmt: FMT.und},
-  {h: "Contado", w: 10, fmt: FMT.und, bold: true}, {h: "Diferencia", w: 11, fmt: FMT.dif, signo: true}, {h: "Estado", w: 24, estado: true, wrap: true},
-  {h: "Primera lectura", w: 18}, {h: "Última lectura", w: 18}, {h: "Costo unit.", w: 11, fmt: FMT.usd}, {h: "Valor diferencia", w: 13, fmt: FMT.usd, signo: true}];
-const filaRes = x => [x.cod, x.bc, x.desc, x.s0, x.vAntes, x.vVentana, x.vTotal, x.teoMin, x.teoMax, x.contado, x.dif,
-  ESTADOS[x.est] + (x.noInv || (x.s0 === 0 && x.contado > 0) ? " · sin existencia en sistema" : "") + (x.pend ? " · sin validar" : ""),
-  fechaHora(x.t1), fechaHora(x.t2), x.costo, x.valor];
+  {h: "Contado", w: 10, fmt: FMT.und, bold: true}, {h: "Contado depósito", w: 10, fmt: FMT.und}, {h: "Contado piso", w: 10, fmt: FMT.und},
+  {h: "Diferencia", w: 11, fmt: FMT.dif, signo: true}, {h: "Estado", w: 24, estado: true, wrap: true},
+  {h: "Primera lectura", w: 18}, {h: "Última lectura", w: 18}, {h: "Hora del teórico", w: 18}, {h: "Costo unit.", w: 11, fmt: FMT.usd}, {h: "Valor diferencia", w: 13, fmt: FMT.usd, signo: true}];
+const filaRes = x => [x.cod, x.bc, x.desc, x.s0, x.vAntes, x.vVentana, x.vTotal, x.teoMin, x.teoMax, x.contado,
+  x.cDep || x.cPiso ? x.cDep : null, x.cDep || x.cPiso ? x.cPiso : null, x.dif,
+  ESTADOS[x.est] + (x.noInv || (x.s0 === 0 && x.contado > 0) ? " · sin existencia en sistema" : "") + (x.soloDep ? " · solo en depósito (no apareció en piso)" : "") + (x.cSin && (x.cDep || x.cPiso) ? " · con lecturas sin zona" : "") + (x.pend ? " · sin validar" : ""),
+  fechaHora(x.t1), fechaHora(x.t2), x.tRef ? fechaHora(x.tRef) : "", x.costo, x.valor];
 const ordenEst = {FALTANTE: 0, SOBRANTE: 1, NO_REGISTRADO: 2, NO_CONTADO: 3, OK_VENTA: 4, OK: 5, SIN_EXISTENCIA: 6};
 function subtitulo() {
   const v = S.cortes.length ? `Validado con ${nombreRep(ultimoRep())} de las ${hora(ultimoRep().t)}` : "PRELIMINAR · sin Movimiento de Inventario";
@@ -1958,7 +2041,7 @@ async function libroResultado() {
   X.utils.book_append_sheet(wb, hojaTabla("RESULTADO COMPLETO", subtitulo(), COLS_RES, rows.map(filaRes), i => rows[i].est), "Resultado");
 
   // --- Lecturas ---
-  const colsL = [{h: "Fecha y hora", w: 20}, {h: "Código", w: 16}, {h: "Código leído", w: 18}, {h: "Descripción", w: 46, wrap: true}, {h: "Cantidad", w: 10, fmt: FMT.dif, signo: true}, {h: "Origen", w: 16}, {h: "Usuario", w: 14}];
+  const colsL = [{h: "Fecha y hora", w: 20}, {h: "Código", w: 16}, {h: "Código leído", w: 18}, {h: "Descripción", w: 46, wrap: true}, {h: "Cantidad", w: 10, fmt: FMT.dif, signo: true}, {h: "Origen", w: 16}, {h: "Usuario", w: 14}, {h: "Zona", w: 14}];
   const el = C.elim || [];
   if (el.length) {
     const colsE = [{h: "Fecha y hora", w: 20}, {h: "Código", w: 18}, {h: "Descripción", w: 46, wrap: true}, {h: "Cantidad quitada", w: 12, fmt: FMT.und}, {h: "Lecturas", w: 10, fmt: FMT.und}, {h: "Usuario", w: 20}, {h: "Autorizó", w: 20}];
@@ -1972,7 +2055,7 @@ async function libroResultado() {
       al.sort((a, b) => a[1].t - b[1].t).map(([code, a]) => { const it = item(a.k); return [fechaHora(a.t), code, it ? (it.bc || it.cod) : "SIN EXISTENCIA", it ? it.desc : "Contado como sin existencia en sistema", a.nombre || a.us || ""]; })), "Códigos asociados");
   }
   X.utils.book_append_sheet(wb, hojaTabla("LECTURAS", subtitulo(), colsL,
-    log.map(l => { const it = item(l.k); return [fechaHora(l.t), it ? it.cod : "", l.bc, it ? it.desc : "SIN EXISTENCIA EN SISTEMA", l.q, l.o, l.us || ""]; })), "Lecturas");
+    log.map(l => { const it = item(l.k); return [fechaHora(l.t), it ? it.cod : "", l.bc, it ? it.desc : "SIN EXISTENCIA EN SISTEMA", l.q, l.o, l.us || "", ZONAS[zonaDe(l)] || "Sin zona"]; })), "Lecturas");
 
   // --- Reportes ---
   const colsR = [{h: "Generado", w: 22}, {h: "Reporte", w: 22}, {h: "Archivo", w: 46}, {h: "Unidades vendidas en el día", w: 16, fmt: FMT.und}, {h: "Vendido durante la toma (formato anterior)", w: 16, fmt: FMT.und}];
@@ -2430,7 +2513,7 @@ function pintarModoAud() {
   const activo = AUDMODO && !!AUD() && puedeRecontarAud();
   if (AUDMODO && !activo) AUDMODO = false;
   $("#audScan").hidden = !activo;
-  ["#last", "#kProd", "#logList"].forEach(id => { const cd = $(id).closest(".card"); if (cd) cd.hidden = activo; });
+  ["#last", "#kProd", "#logList", "#zonaCard"].forEach(id => { const cd = $(id).closest(".card"); if (cd) cd.hidden = activo; });
   if (!activo) return false;
   $("#scanWarn").hidden = true;
   const a = AUD(), rec = recuentosAud(), hechos = a.items.filter(i => rec[i.k]).length, c = S.cnt, k = c.audUlt;
@@ -2925,21 +3008,21 @@ $("#syncSt").onclick = () => {
 let CNCACHE = null;
 function CN() {
   if (!SRV || !USER || !puede("equipo")) return S.cnt;
-  const mio = USER.u + "|" + SY.device, otros = Object.keys(EQUIPO).filter(k => k !== mio && EQUIPO[k]).map(k => EQUIPO[k]);
+  const mio = USER.u + "|" + SY.device, otros = Object.keys(EQUIPO).filter(k => k !== mio && EQUIPO[k]).map(k => [k, EQUIPO[k]]);
   if (!otros.length) return S.cnt;
-  const clave = [S.cnt.seq, S.cnt.log.length, Object.keys(S.cnt.conteo).length, (S.cnt.elim || []).length, Object.keys(S.cnt.alias || {}).length, JSON.stringify(S.cnt.recuento || {}).length, SY.eqVer, TOMA && TOMA.id].join("|");
+  const clave = [S.cnt.seq, S.cnt.log.length, S.cnt.zona, S.cnt.log.filter(l => l.z).length, Object.keys(S.cnt.conteo).length, (S.cnt.elim || []).length, Object.keys(S.cnt.alias || {}).length, JSON.stringify(S.cnt.recuento || {}).length, SY.eqVer, TOMA && TOMA.id].join("|");
   if (CNCACHE && CNCACHE.clave === clave) return CNCACHE.c;
-  const m = {conteo: {...S.cnt.conteo}, log: [...S.cnt.log], raw: {}, elim: [...(S.cnt.elim || [])], alias: {}, recuento: {}, seq: S.cnt.seq, last: S.cnt.last};
-  for (const c of otros) {
+  const m = {conteo: {...S.cnt.conteo}, log: S.cnt.log.map(l => ({...l, dv: mio})), raw: {}, elim: [...(S.cnt.elim || [])], alias: {}, recuento: {}, seq: S.cnt.seq, last: S.cnt.last};
+  for (const [dv, c] of otros) {
     for (const k in c.conteo) m.conteo[k] = r3((m.conteo[k] || 0) + (+c.conteo[k] || 0));
-    Object.assign(m.raw, c.raw || {}); Object.assign(m.alias, c.alias || {}); for (const [k, v] of Object.entries(c.recuento || {})) if (!m.recuento[k] || v.t > m.recuento[k].t) m.recuento[k] = v; for (const l of c.log || []) m.log.push(l); if (c.elim) m.elim.push(...c.elim);
+    Object.assign(m.raw, c.raw || {}); Object.assign(m.alias, c.alias || {}); for (const [k, v] of Object.entries(c.recuento || {})) if (!m.recuento[k] || v.t > m.recuento[k].t) m.recuento[k] = v; for (const l of c.log || []) m.log.push({...l, dv}); if (c.elim) m.elim.push(...c.elim);
   }
   Object.assign(m.raw, S.cnt.raw); Object.assign(m.alias, S.cnt.alias || {}); for (const [k, v] of Object.entries(S.cnt.recuento || {})) if (!m.recuento[k] || v.t >= m.recuento[k].t) m.recuento[k] = v; m.log.sort((a, b) => a.t - b.t);
   CNCACHE = {clave, c: m}; return m;
 }
 function adoptarMeta(t) {
   const m = t.meta || {};
-  S.meta = {...S.meta, cerrada: m.cerrada || null, historial: m.historial || [], ...(m.tol != null ? {tol: m.tol} : {}), ...("auditoria" in m && !SY.st.audCambio ? {auditoria: m.auditoria} : {})};
+  S.meta = {...S.meta, cerrada: m.cerrada || null, historial: m.historial || [], ...(m.tol != null ? {tol: m.tol} : {}), ...(m.zonas ? {zonas: m.zonas} : {}), ...("auditoria" in m && !SY.st.audCambio ? {auditoria: m.auditoria} : {})};
   SY.st.meta_ver = t.meta_ver; if (!m.cerrada) SY.st.bloq = false;
   return DB.set("meta", S.meta);
 }
@@ -2963,7 +3046,7 @@ async function sincronizar() {
         catch (e) { if (e.status !== 409 && e.status !== 423) throw e; toast("⚠ " + e.message); st.cortes_ver = -1; } }
       hecho("cortes", v); }
     if (st.pend.meta) { const v = st.pend.meta;
-      try { const t = await api(ruta + "/meta", {method: "PUT", body: {meta: {cerrada: S.meta.cerrada || null, historial: S.meta.historial || [], tol: S.meta.tol, ...(st.audCambio ? {auditoria: S.meta.auditoria || null} : {})}, base: st.meta_ver, grant: st.grant}});
+      try { const t = await api(ruta + "/meta", {method: "PUT", body: {meta: {cerrada: S.meta.cerrada || null, historial: S.meta.historial || [], tol: S.meta.tol, zonas: S.meta.zonas || {}, ...(st.audCambio ? {auditoria: S.meta.auditoria || null} : {})}, base: st.meta_ver, grant: st.grant}});
             SY.aplicando = true; await adoptarMeta(t); SY.aplicando = false; st.audCambio = false; }
       catch (e) { if (![403, 409, 423].includes(e.status)) throw e; toast("⚠ " + e.message + ". Se usa el estado del servidor.");
             if (e.data && e.data.toma) { SY.aplicando = true; await adoptarMeta(e.data.toma); SY.aplicando = false; cambio = true; } }
