@@ -96,6 +96,8 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
 .prev th{background:#eef3f5}
 #toast{position:fixed;left:50%;bottom:calc(20px + env(safe-area-inset-bottom));transform:translateX(-50%) translateY(140px);background:#263238;color:#fff;padding:11px 16px;border-radius:10px;font-size:14px;transition:transform .25s;z-index:50;max-width:92vw;text-align:center}
 #toast.show{transform:translateX(-50%) translateY(0)}
+#updBar{position:fixed;left:0;right:0;top:0;z-index:200;background:#a86500;color:#fff;padding:calc(10px + env(safe-area-inset-top)) 14px 10px;display:flex;gap:10px;align-items:center;box-shadow:0 2px 10px rgba(0,0,0,.25);font-size:14px}
+#updBar[hidden]{display:none}#updBar b{display:block;font-size:15px}#updBar .btn{flex:0 0 auto;background:#fff;color:#a86500;padding:10px 12px}
 .modo{display:flex;align-items:center;gap:10px;margin-top:12px;padding:10px;border-radius:10px;background:#f2f6f8;font-size:14px;font-weight:600;color:var(--pri)}
 .modo input{width:22px;height:22px}
 #qVal{font-size:34px;text-align:center;font-weight:800;margin-top:12px;padding:12px}
@@ -375,7 +377,7 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
 
   <div class="card" id="cardAud" hidden>
     <h3>🔎 Corte de auditoría</h3>
-    <div class="mut">Selecciona las diferencias relevantes en <b>valores</b> y en <b>unidades</b> contra el <b>teórico inicial</b> (existencia del Reporte de Inventario, sin descontar ventas) para que los gerentes revaliden esos códigos.</div>
+    <div class="mut">Con la toma <b>cerrada</b> y el <b>Movimiento de Inventario</b> cargado (exportado con la tienda cerrada), selecciona las diferencias relevantes en <b>valores</b> y en <b>unidades</b> (contado contra teórico, con las ventas ya descontadas) para que los gerentes revaliden esos códigos. El recuento se compara contra el <b>stock del sistema al cierre</b>.</div>
     <div id="audGen">
       <div class="grid2" style="margin-top:8px">
         <div><label class="f">Diferencia mínima en $</label><input type="number" id="audV" min="0" step="0.01" inputmode="decimal" value="10"></div>
@@ -394,8 +396,8 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
     <div id="audResBox" hidden>
       <h3 style="margin:14px 0 4px">Resultado de la auditoría</h3>
       <div class="chips" id="audResChips"></div>
-      <table class="tbl"><thead><tr><th>Producto</th><th>Teórico inicial</th><th>Contado</th><th>Recuento</th><th>Dif.</th></tr></thead><tbody id="audResBody"></tbody></table>
-      <div class="mut" style="margin-top:6px">Dif. = recuento − teórico inicial (si aún no se recontó, contado − teórico inicial).</div>
+      <table class="tbl"><thead><tr><th>Producto</th><th>Teórico</th><th>Contado</th><th>Recuento</th><th>Dif.</th></tr></thead><tbody id="audResBody"></tbody></table>
+      <div class="mut" style="margin-top:6px">Teórico = inicial menos lo vendido al contar. Dif. = recuento − stock del sistema al cierre (si aún no se recontó, contado − teórico).</div>
     </div>
   </div>
 
@@ -552,6 +554,7 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
 
 <input type="file" id="fileIn" accept=".xlsx,.xls,.csv,.txt,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.ms-excel,text/csv" hidden>
 <div id="toast"></div>
+<div id="updBar" hidden><div style="flex:1"><b>🔄 Nueva versión de la app</b>Guarda y sube tus lecturas, y se actualiza. No se pierde nada de lo contado.</div><button class="btn" id="btnUpd">Guardar y actualizar</button></div>
 
 <script src="config.js"></script>
 <script src="lib/xlsx.bundle.js" defer></script>
@@ -2357,24 +2360,33 @@ $("#btnPdf").onclick = e => conBoton(e.currentTarget, async () => { descargar(aw
 const AUD = () => S.meta && S.meta.auditoria && S.meta.auditoria.items ? S.meta.auditoria : null;
 const puedeGenerarAud = () => !!S.inv && verDif() && verStock() && (puede("exportar") || puede("cerrar"));
 const puedeRecontarAud = () => !!AUD() && (puede("cargar") || puede("exportar") || puede("cerrar"));
+// El corte usa las diferencias YA VALIDADAS con el Movimiento de Inventario (contado contra teórico con ventas descontadas).
+// Cada producto guarda además el stock del sistema al cierre (inicial + todos los movimientos cargados):
+// con la tienda cerrada, el recuento se compara contra ese stock.
+const condicionAud = () => !S.inv ? "Carga el Reporte de Inventario." : !esMovRep() ? "Primero carga el Movimiento de Inventario (exportado con la tienda cerrada)."
+  : !cerrada() ? "Primero cierra la toma: el corte se genera con las diferencias definitivas." : "";
 function candidatosAuditoria(umbV, umbU, nc) {
-  const out = [];
+  const out = [], {por, cubre} = movimientosPorProducto();
   for (const x of calcular()) {
     const fue = x.t1 != null, s0 = x.noInv ? 0 : (x.s0 || 0);
     if (!fue && (!nc || x.noInv)) continue;
-    const contado = fue ? x.contado : 0, dif = r3(contado - s0), valor = x.costo != null ? r3(dif * x.costo) : null;
+    if (x.est === "SIN_EXISTENCIA") continue;
+    const contado = fue ? x.contado : 0, dif = r3(x.dif || 0), valor = x.costo != null ? r3(dif * x.costo) : null;
     if (!dif) continue;
     if (!(Math.abs(dif) >= umbU || (valor != null && Math.abs(valor) >= umbV))) continue;
-    out.push({k: x.k, cod: x.cod, bc: x.bc, desc: x.desc, s0, contado, dif, costo: x.costo, valor, fue});
+    out.push({k: x.k, cod: x.cod, bc: x.bc, desc: x.desc, s0, vend: r3(x.vTotal || 0), teo: r3(contado - dif), contado, dif, costo: x.costo, valor,
+              fin: x.noInv ? 0 : teoricoEn(s0, por[x.k], cubre), fue});
   }
   return out.sort((a, b) => Math.abs(b.valor || 0) - Math.abs(a.valor || 0) || Math.abs(b.dif) - Math.abs(a.dif));
 }
 const umbralesAud = () => ({umbV: Math.max(0, parseNum($("#audV").value)), umbU: Math.max(0, parseNum($("#audU").value)), nc: $("#audNC").checked});
 function previaAud() {
   if (!puedeGenerarAud()) return;
+  const falta = condicionAud(); $("#btnAudGen").disabled = !!falta;
+  if (falta) { $("#audPrev").innerHTML = "⚠ " + falta; return; }
   const {umbV, umbU, nc} = umbralesAud(), l = candidatosAuditoria(umbV, umbU, nc);
   const v = l.reduce((a, x) => a + Math.abs(x.valor || 0), 0);
-  $("#audPrev").innerHTML = l.length ? `Entrarían <b>${l.length} productos</b> (diferencia ≥ $ ${fmt(umbV)} o ≥ ${fmt(umbU)} und) · $ ${r3(v).toLocaleString("es-VE", {minimumFractionDigits: 2, maximumFractionDigits: 2})} en diferencias.` : "Ningún producto supera esos umbrales.";
+  $("#audPrev").innerHTML = l.length ? `Entrarían <b>${l.length} productos</b> (diferencia con ventas descontadas ≥ $ ${fmt(umbV)} o ≥ ${fmt(umbU)} und) · $ ${r3(v).toLocaleString("es-VE", {minimumFractionDigits: 2, maximumFractionDigits: 2})} en diferencias.` : "Ningún producto supera esos umbrales.";
 }
 ["#audV", "#audU", "#audNC"].forEach(id => $(id).addEventListener("input", previaAud));
 // Recuentos: los propios y (para quien consolida) los de todo el equipo; el más reciente manda
@@ -2384,8 +2396,14 @@ function recuentosAud() {
   for (const [k, v] of Object.entries(C.recuento || {})) if (v && v.aud === a.id && (!r[k] || v.t > r[k].t)) r[k] = v;
   return r;
 }
+// Base del recuento: stock del sistema al cierre (cortes nuevos) o, en cortes de la versión anterior, el teórico inicial
+const baseAud = it => it.fin != null ? it.fin : it.s0;
+const difRecAud = (it, rec) => rec && baseAud(it) != null ? r3(rec.q - baseAud(it)) : null;
 function estadoAud(it, rec) {
   if (!rec) return {cod: "PEND", txt: "Pendiente", cls: "warn"};
+  if (it.fin != null) { const d = difRecAud(it, rec);
+    return d === r3(it.dif) ? {cod: "CONF", txt: "Confirma la diferencia", cls: "ok"}
+      : {cod: "CORR", txt: `Corregido: dif. definitiva ${d > 0 ? "+" : ""}${fmt(d)} (antes ${it.dif > 0 ? "+" : ""}${fmt(it.dif)})`, cls: "bad"}; }
   if (it.contado == null) return {cod: "REC", txt: "Recontado", cls: "ok"};
   if (r3(rec.q) === r3(it.contado)) return {cod: "CONF", txt: "Confirma el conteo", cls: "ok"};
   return {cod: "CORR", txt: `Corregido (antes ${fmt(it.contado)})`, cls: "bad"};
@@ -2403,7 +2421,9 @@ function renderAuditoria() {
   const corr = a.items.filter(i => estadoAud(i, rec[i.k]).cod === "CORR").length;
   $("#audEst").className = "status" + (hechos === n ? " on" : "");
   $("#audEst").innerHTML = `Corte del ${fechaHora(a.t)} por ${esc(a.por || "")} · <b>${n} productos</b> (≥ $ ${fmt(a.umbV)} o ≥ ${fmt(a.umbU)} und)<br>
-    Recontados: <b>${hechos} de ${n}</b>${hechos ? ` · ${hechos - corr} confirman el conteo · <b style="color:var(--bad)">${corr} corregidos</b>` : ""}`;
+    Recontados: <b>${hechos} de ${n}</b>${hechos ? ` · ${hechos - corr} confirman · <b style="color:var(--bad)">${corr} corregidos</b>` : ""}
+    ${a.fin ? `<br><small>Diferencias con ventas descontadas · recuento contra el stock del sistema al cierre (movimientos hasta ${fechaHora(a.finT)}).</small>` : "<br><small>⚠ Corte de la versión anterior: compara contra el teórico inicial, sin descontar ventas. Regenera el corte para usar las ventas.</small>"}
+    ${a.fin && esMovRep() && movimientosPorProducto().cubre > a.finT ? `<br><b style="color:var(--warn)">⚠ Se cargó un Movimiento de Inventario más reciente: regenera el corte para actualizar el stock al cierre (los recuentos se conservan).</b>` : ""}`;
   $("#btnAudXls").hidden = $("#btnAudPdf").hidden = !verDif() || !puede("exportar");
   pintarResultadosAud(rec);
 }
@@ -2416,19 +2436,20 @@ function pintarResultadosAud(rec) {
     .map(([k, l]) => `<button data-f="${k}" class="${audResF === k ? "on" : ""}">${l} (${a.items.filter(F[k]).length})</button>`).join("");
   $("#audResChips").querySelectorAll("button").forEach(b => b.onclick = () => { audResF = b.dataset.f; pintarResultadosAud(recuentosAud()); });
   const l = a.items.filter(F[audResF]);
-  $("#audResBody").innerHTML = l.length ? l.map(i => { const r = rec[i.k], e = estadoAud(i, r), d = r ? r3(r.q - i.s0) : i.dif;
+  $("#audResBody").innerHTML = l.length ? l.map(i => { const r = rec[i.k], e = estadoAud(i, r), d = r ? difRecAud(i, r) : i.dif;
     return `<tr><td><div>${esc(i.desc)}</div><small>${esc(i.bc || i.cod)}</small><br><span class="est ${e.cod === "CORR" ? "FALTANTE" : e.cod === "PEND" ? "NO_CONTADO" : "OK"}">${esc(e.txt)}</span>${r ? `<br><small>${esc(r.nombre || r.us || "")} · ${hora(r.t)}${r.n ? ` · ${r.n} lect.` : ""}</small>` : ""}</td>
-      <td>${fmt(i.s0)}</td><td>${fmt(i.contado)}</td><td><b>${r ? fmt(r.q) : "—"}</b></td><td class="${d < 0 ? "neg" : d > 0 ? "pos" : "zero"}">${d > 0 ? "+" : ""}${fmt(d)}</td></tr>`; }).join("")
+      <td>${fmt(i.fin != null ? i.teo : i.s0)}</td><td>${fmt(i.contado)}</td><td><b>${r ? fmt(r.q) : "—"}</b></td><td class="${d < 0 ? "neg" : d > 0 ? "pos" : "zero"}">${d > 0 ? "+" : ""}${fmt(d)}</td></tr>`; }).join("")
     : `<tr><td colspan="5" class="mut">Sin productos en este filtro.</td></tr>`;
 }
 $("#btnAudGen").onclick = async () => {
   if (!puedeGenerarAud()) return toast("Tu usuario no puede generar el corte de auditoría");
+  const falta = condicionAud(); if (falta) return toast(falta);
   const {umbV, umbU, nc} = umbralesAud(), l = candidatosAuditoria(umbV, umbU, nc);
   if (!l.length) return toast("Ningún producto supera esos umbrales");
   if (AUD() && !confirm("Ya hay un corte de auditoría. Al regenerarlo, los recuentos hechos se conservan solo para los productos que sigan en el corte. ¿Continuar?")) return;
   const prev = AUD();
   S.meta.auditoria = {id: prev ? prev.id : Date.now(), t: Date.now(), por: USER ? USER.nombre : (S.meta.resp || ""), umbV, umbU, nc,
-    inv: {t: S.inv.t, archivo: S.inv.archivo}, items: l.map(({fue, ...x}) => x)};
+    inv: {t: S.inv.t, archivo: S.inv.archivo}, fin: true, finT: movimientosPorProducto().cubre, items: l.map(({fue, ...x}) => x)};
   if (SRV) SY.st.audCambio = true;
   await DB.set("meta", S.meta); renderAuditoria(); toast(`Corte de auditoría generado: ${l.length} productos para revalidar`);
 };
@@ -2438,20 +2459,20 @@ function abrirRecuento() { if (!puedeRecontarAud()) return; audFiltro = AUD().it
 function pintarRecuento() {
   const a = AUD(); if (!a) return;
   const rec = recuentosAud(), vs = verStock() && a.items.some(i => i.s0 != null), q = normH($("#audBuscar").value), qc = normBC($("#audBuscar").value);
-  $("#audInfo").innerHTML = `Recuenta cada producto y escribe la cantidad física. ${vs ? "Se compara contra el <b>teórico inicial</b> (Reporte de Inventario de las " + hora(a.inv.t) + ")." : "El resultado lo ve el administrador."}`;
+  $("#audInfo").innerHTML = `Recuenta cada producto (depósito + piso) y escribe la cantidad física. ${vs ? (a.fin ? "Se compara contra el <b>stock del sistema al cierre</b> (inicial menos todo lo vendido; movimientos hasta " + fechaHora(a.finT) + ")." : "Se compara contra el <b>teórico inicial</b> (Reporte de Inventario de las " + hora(a.inv.t) + ").") : "El resultado lo ve el administrador."}`;
   const F = {PEND: i => !rec[i.k], HECHO: i => !!rec[i.k], ALL: () => true};
   const cuenta = f => a.items.filter(F[f]).length;
   $("#audChips").innerHTML = [["PEND", "Pendientes"], ["HECHO", "Recontados"], ["ALL", "Todos"]].map(([k, l]) => `<button data-f="${k}" class="${audFiltro === k ? "on" : ""}">${l} (${cuenta(k)})</button>`).join("");
   $("#audChips").querySelectorAll("button").forEach(b => b.onclick = () => { audFiltro = b.dataset.f; pintarRecuento(); });
   const l = a.items.filter(F[audFiltro]).filter(i => !q || normH(`${i.desc} ${i.cod} ${i.bc}`).includes(q) || (qc && (normBC(i.bc) === qc || normBC(i.cod) === qc || claveDe($("#audBuscar").value) === i.k)));
-  $("#audList").innerHTML = l.length ? l.map(i => { const r = rec[i.k], e = estadoAud(i, r), dR = r && i.s0 != null ? r3(r.q - i.s0) : null;
+  $("#audList").innerHTML = l.length ? l.map(i => { const r = rec[i.k], e = estadoAud(i, r), dR = difRecAud(i, r);
     return `<li style="display:block;padding:10px 2px"><div style="font-weight:700">${esc(i.desc)}</div>
       <small class="mut">${esc(i.bc || i.cod)}${i.cod && i.cod !== i.bc ? " · Cód. " + esc(i.cod) : ""}</small>
-      ${vs ? `<div class="mut" style="margin-top:3px">Teórico inicial <b>${fmt(i.s0)}</b> · Contado <b>${fmt(i.contado)}</b> · Dif. <b style="color:${i.dif < 0 ? "var(--bad)" : "var(--sob)"}">${i.dif > 0 ? "+" : ""}${fmt(i.dif)}</b>${i.valor != null ? ` ($ ${fmt(i.valor)})` : ""}</div>` : ""}
+      ${vs ? `<div class="mut" style="margin-top:3px">${i.fin != null ? `Inicial <b>${fmt(i.s0)}</b> · Vendido al contar <b>${fmt(i.vend)}</b> · Teórico <b>${fmt(i.teo)}</b> · ` : `Teórico inicial <b>${fmt(i.s0)}</b> · `}Contado <b>${fmt(i.contado)}</b> · Dif. <b style="color:${i.dif < 0 ? "var(--bad)" : "var(--sob)"}">${i.dif > 0 ? "+" : ""}${fmt(i.dif)}</b>${i.valor != null ? ` ($ ${fmt(i.valor)})` : ""}</div>` : ""}
       <div class="row" style="margin-top:6px"><input type="number" inputmode="decimal" min="0" data-k="${esc(i.k)}" placeholder="Recuento" value="${r ? r.q : ""}" style="flex:1">
         <button class="btn" data-g="${esc(i.k)}" style="flex:0 0 auto">${r ? "Actualizar" : "Guardar"}</button></div>
       ${r ? `<div style="margin-top:4px;font-size:13px"><span class="tag" style="background:${e.cls === "bad" ? "#fdeded;color:var(--bad)" : "#eaf6ed;color:var(--ok)"}">${esc(e.txt)}</span>
-        ${vs && dR != null ? ` Dif. contra teórico inicial: <b>${dR > 0 ? "+" : ""}${fmt(dR)}</b>` : ""} <span class="mut">· ${esc(r.nombre || r.us || "")} ${hora(r.t)}</span></div>` : ""}</li>`; }).join("")
+        ${vs && dR != null ? ` ${i.fin != null ? `Stock sistema al cierre ${fmt(i.fin)} · dif. recuento` : "Dif. contra teórico inicial"}: <b>${dR > 0 ? "+" : ""}${fmt(dR)}</b>` : ""} <span class="mut">· ${esc(r.nombre || r.us || "")} ${hora(r.t)}</span></div>` : ""}</li>`; }).join("")
     : `<li class="mut">${audFiltro === "PEND" ? "✅ No quedan productos pendientes." : "Sin productos en este filtro."}</li>`;
   $("#audList").querySelectorAll("button[data-g]").forEach(b => b.onclick = () => guardarRecuento(b.dataset.g));
   $("#audList").querySelectorAll("input[data-k]").forEach(i => i.onkeydown = e => { if (e.key === "Enter") { e.preventDefault(); guardarRecuento(i.dataset.k); } });
@@ -2538,18 +2559,19 @@ $("#audCerrar").onclick = () => { $("#dlgAud").close(); renderAuditoria(); };
 // Reporte de auditoría
 function filasReporteAud() {
   const a = AUD(), rec = recuentosAud();
-  return a.items.map(i => { const r = rec[i.k], e = estadoAud(i, r), dR = r ? r3(r.q - i.s0) : null;
+  return a.items.map(i => { const r = rec[i.k], e = estadoAud(i, r), dR = difRecAud(i, r);
     return {i, r, e, dR, vR: r && i.costo != null ? r3(dR * i.costo) : null}; });
 }
 $("#btnAudXls").onclick = e => conBoton(e.currentTarget, async () => {
   const X = await esperarXLSX(), a = AUD(), f = filasReporteAud(), wb = X.utils.book_new();
-  const cols = [{h: "Código", w: 14}, {h: "Código de barras", w: 17}, {h: "Descripción", w: 44, wrap: true}, {h: "Teórico inicial", w: 11, fmt: FMT.und}, {h: "Contado", w: 10, fmt: FMT.und},
+  const cols = [{h: "Código", w: 14}, {h: "Código de barras", w: 17}, {h: "Descripción", w: 44, wrap: true}, {h: "Inventario inicial", w: 11, fmt: FMT.und}, {h: "Vendido al contar", w: 11, fmt: FMT.und},
+    {h: "Teórico", w: 10, fmt: FMT.und}, {h: "Contado", w: 10, fmt: FMT.und},
     {h: "Dif. und", w: 10, fmt: FMT.dif, signo: true}, {h: "Costo", w: 10, fmt: FMT.usd}, {h: "Dif. $", w: 12, fmt: FMT.usd, signo: true},
-    {h: "Recuento", w: 10, fmt: FMT.und}, {h: "Dif. recuento und", w: 12, fmt: FMT.dif, signo: true}, {h: "Dif. recuento $", w: 13, fmt: FMT.usd, signo: true},
-    {h: "Resultado", w: 24}, {h: "Recontó", w: 18}, {h: "Hora recuento", w: 18}];
-  const sub = `${subtitulo()}   ·   Teórico inicial = Reporte de Inventario de las ${hora(a.inv.t)} (sin descontar ventas)   ·   Umbral: ≥ $ ${fmt(a.umbV)} o ≥ ${fmt(a.umbU)} und`;
+    {h: "Stock sistema al cierre", w: 12, fmt: FMT.und}, {h: "Recuento", w: 10, fmt: FMT.und}, {h: "Dif. recuento und", w: 12, fmt: FMT.dif, signo: true}, {h: "Dif. recuento $", w: 13, fmt: FMT.usd, signo: true},
+    {h: "Resultado", w: 30, wrap: true}, {h: "Recontó", w: 18}, {h: "Hora recuento", w: 18}];
+  const sub = `${subtitulo()}   ·   ${a.fin ? `Diferencias con ventas descontadas · recuento contra stock del sistema al cierre (movimientos hasta ${fechaHora(a.finT)})` : `Teórico inicial = Reporte de Inventario de las ${hora(a.inv.t)} (sin descontar ventas)`}   ·   Umbral: ≥ $ ${fmt(a.umbV)} o ≥ ${fmt(a.umbU)} und`;
   X.utils.book_append_sheet(wb, hojaTabla(`CORTE DE AUDITORÍA · ${f.length} productos · generado ${fechaHora(a.t)} por ${a.por || ""}`, sub, cols,
-    f.map(({i, r, e, dR, vR}) => [i.cod, i.bc, i.desc, i.s0, i.contado, i.dif, i.costo, i.valor, r ? r.q : null, dR, vR, e.txt, r ? (r.nombre || r.us) : "", r ? fechaHora(r.t) : ""]),
+    f.map(({i, r, e, dR, vR}) => [i.cod, i.bc, i.desc, i.s0, i.fin != null ? i.vend : null, i.fin != null ? i.teo : i.s0, i.contado, i.dif, i.costo, i.valor, baseAud(i), r ? r.q : null, dR, vR, e.txt, r ? (r.nombre || r.us) : "", r ? fechaHora(r.t) : ""]),
     n => ({PEND: "NO_CONTADO", CONF: "OK", CORR: "FALTANTE", REC: "OK"})[f[n].e.cod]), "Auditoría");
   descargar(blobLibro(wb), `Auditoria_${base()}.xlsx`); toast("Excel de auditoría descargado");
 });
@@ -2565,11 +2587,12 @@ $("#btnAudPdf").onclick = e => conBoton(e.currentTarget, async () => {
   doc.text(txt(`${f.length} productos · umbral >= $ ${fmt(a.umbV)} o >= ${fmt(a.umbU)} und`), W - M, 48, {align: "right"});
   doc.setTextColor(60); doc.setFontSize(9);
   const hechos = f.filter(x => x.r).length, corr = f.filter(x => x.e.cod === "CORR").length;
-  doc.text(txt(`Teorico inicial = existencia del Reporte de Inventario de las ${hora(a.inv.t)} (${a.inv.archivo || ""}), sin descontar ventas.   Recontados: ${hechos} de ${f.length} · corregidos: ${corr}`), M, 84);
+  doc.text(txt(a.fin ? `Dif. = contado - teorico (inicial menos lo vendido al contar). Recuento contra stock del sistema al cierre (movimientos hasta ${fechaHora(a.finT)}).   Recontados: ${hechos} de ${f.length} · corregidos: ${corr}`
+    : `Teorico inicial = existencia del Reporte de Inventario de las ${hora(a.inv.t)} (${a.inv.archivo || ""}), sin descontar ventas.   Recontados: ${hechos} de ${f.length} · corregidos: ${corr}`), M, 84);
   doc.autoTable({startY: 94, margin: {left: M, right: M}, theme: "grid",
-    head: [["Codigo / Barra", "Descripcion", "Teorico inicial", "Contado", "Dif. und", "Dif. $", "Recuento", "Dif. recuento", "Resultado", "Firma / observacion"]],
-    body: f.map(({i, r, e, dR}) => [txt(`${i.bc || i.cod}${i.cod && i.cod !== i.bc ? "\n" + i.cod : ""}`), txt(i.desc), fmt(i.s0), fmt(i.contado), sig(i.dif), usd(i.valor),
-      r ? fmt(r.q) : "", r ? sig(dR) : "", txt(r ? e.txt + "\n" + (r.nombre || r.us || "") + " " + hora(r.t) : ""), ""]),
+    head: [["Codigo / Barra", "Descripcion", a.fin ? "Teorico" : "Teorico inicial", "Contado", "Dif. und", "Dif. $", a.fin ? "Recuento / stock cierre" : "Recuento", "Dif. recuento", "Resultado", "Firma / observacion"]],
+    body: f.map(({i, r, e, dR}) => [txt(`${i.bc || i.cod}${i.cod && i.cod !== i.bc ? "\n" + i.cod : ""}`), txt(i.desc), fmt(i.fin != null ? i.teo : i.s0), fmt(i.contado), sig(i.dif), usd(i.valor),
+      i.fin != null ? `${r ? fmt(r.q) : "___"} / ${fmt(i.fin)}` : r ? fmt(r.q) : "", r ? sig(dR) : "", txt(r ? e.txt + "\n" + (r.nombre || r.us || "") + " " + hora(r.t) : ""), ""]),
     styles: {fontSize: 8, cellPadding: 4, valign: "middle", lineColor: [213, 221, 227]}, headStyles: {fillColor: [15, 76, 92], textColor: 255, fontStyle: "bold"},
     columnStyles: {0: {cellWidth: 86}, 1: {cellWidth: 170}, 2: {halign: "right"}, 3: {halign: "right"}, 4: {halign: "right", fontStyle: "bold"}, 5: {halign: "right"}, 6: {halign: "right", cellWidth: 56}, 7: {halign: "right"}, 9: {cellWidth: 100}},
     didParseCell: d => { if (d.section !== "body") return; const x = f[d.row.index];
@@ -3103,6 +3126,20 @@ if (SRV) {
   document.addEventListener("visibilitychange", () => { if (document.hidden) { if (nPend()) sincronizar(); } else sincronizar(); });
 }
 
+/* ---------- Actualización segura ---------- */
+$("#btnUpd").onclick = async () => {
+  const b = $("#btnUpd"); b.disabled = true; b.textContent = "Guardando…";
+  try {
+    cerrarCamara(); await saveCount(true);
+    if (SRV && TOMA && USER) { b.textContent = "Subiendo…"; const fin = Date.now() + 15000, espera = ms => new Promise(r => setTimeout(r, ms));
+      while (SY.corriendo && Date.now() < fin) await espera(300);   // si ya estaba sincronizando, espera a que termine
+      await Promise.race([sincronizar(), espera(Math.max(1000, fin - Date.now()))]); }
+  } catch (e) {}
+  if (SRV && TOMA && nPend() && !confirm("No se pudo subir todo al servidor (sin señal).\n\nTus lecturas quedan GUARDADAS en este teléfono y se suben solas cuando vuelva la señal.\n\n¿Actualizar ahora?")) {
+    b.disabled = false; b.textContent = "Guardar y actualizar"; return; }
+  b.textContent = "Actualizando…"; location.reload();
+};
+
 /* ---------- Arranque ---------- */
 (async function init() {
   try {
@@ -3133,10 +3170,23 @@ if (SRV) {
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   document.querySelectorAll(".verApp").forEach(e => e.textContent = VERSION);
   if ("serviceWorker" in navigator && location.protocol.startsWith("http")) {
-    navigator.serviceWorker.register("sw.js").then(r => r.update()).catch(() => {});
-    // Cuando llega una versión nueva, se recarga una sola vez para usarla
-    let recargado = false;
-    navigator.serviceWorker.addEventListener("controllerchange", () => { if (recargado || !navigator.serviceWorker.controller) return; recargado = true; saveCount(true); setTimeout(() => location.reload(), 300); });
+    // Busca versiones nuevas al abrir, cada 5 minutos y al volver a la app
+    navigator.serviceWorker.register("sw.js").then(r => {
+      r.update().catch(() => {});
+      setInterval(() => { if (!document.hidden) r.update().catch(() => {}); }, 5 * 60 * 1000);
+      document.addEventListener("visibilitychange", () => { if (!document.hidden) r.update().catch(() => {}); });
+    }).catch(() => {});
+    // Versión nueva: no se recarga sola en medio del conteo. Avisa en pantalla; al tocar "Guardar y actualizar"
+    // guarda el conteo en el teléfono, intenta subirlo al servidor y recién entonces recarga.
+    let avisada = false, habia = !!navigator.serviceWorker.controller;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (!navigator.serviceWorker.controller) return;
+      if (!habia) { habia = true; return; }   // primera instalación de la app: no es una actualización
+      if (avisada) return; avisada = true;
+      saveCount(true); $("#updBar").hidden = false;
+      if (navigator.vibrate) navigator.vibrate([120, 80, 120]);
+      toast("🔄 Hay una nueva versión: toca «Guardar y actualizar»");
+    });
   }
 })();
 </script>
