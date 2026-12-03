@@ -325,7 +325,7 @@ function invPara(t, conStock) {
   let c = invCache.get(t.id);
   if (!c || c.ver !== t.inv_ver) {
     const inv = J(t.inv), ciego = J(t.inv);
-    if (ciego) { for (const k in ciego.items) { const it = ciego.items[k]; ciego.items[k] = { cod: it.cod, bc: it.bc, desc: it.desc }; } delete ciego.unidades; ciego.ciego = true; }
+    if (ciego) { for (const k in ciego.items) { const it = ciego.items[k]; ciego.items[k] = { cod: it.cod, bc: it.bc, desc: it.desc, ...(it.codP != null ? { codP: it.codP } : {}) }; } delete ciego.unidades; ciego.ciego = true; }
     c = { ver: t.inv_ver, full: JSON.stringify({ ver: t.inv_ver, stock: true, inv }), ciego: JSON.stringify({ ver: t.inv_ver, stock: false, inv: ciego }) };
     invCache.set(t.id, c);
   }

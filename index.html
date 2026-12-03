@@ -486,6 +486,17 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
   </div>
 </dialog>
 
+<dialog id="dlgAmb">
+  <div class="hd">¿Cuál producto es?</div>
+  <div class="bd">
+    <div style="font-size:14px">El código <b id="ambCode" style="font-family:ui-monospace,monospace"></b> corresponde a <b>varios productos</b> en Plade
+      (códigos casi iguales: con o sin ceros, espacios o guiones). Toca el que tienes en la mano.</div>
+    <ul class="list buscador" id="ambList"></ul>
+    <div class="mut" style="margin-top:6px">Mientras la app esté abierta, este código se seguirá contando en el producto que elijas.</div>
+  </div>
+  <div class="ft"><button class="btn sec" id="ambCancel">Descartar lectura</button></div>
+</dialog>
+
 <dialog id="dlgQty">
   <div class="hd">Cantidad contada</div>
   <div class="bd">
@@ -560,7 +571,7 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
 <script src="lib/xlsx.bundle.js" defer></script>
 <script>
 "use strict";
-const VERSION = "15.8.1";
+const VERSION = "15.9";
 // Modo servidor: la app se sirve desde el servidor central (config.js define TI_API). Sin él funciona como antes, solo local.
 try { if (typeof window.TI_API === "string") localStorage.setItem("TI_API", window.TI_API); else window.TI_API = localStorage.getItem("TI_API") || undefined; } catch (e) {}
 const SRV = typeof window.TI_API === "string" && location.protocol.startsWith("http");
@@ -640,12 +651,24 @@ function parseNum(v) {
 }
 const normH = h => String(h ?? "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
 
+// Código exacto de Plade (con ceros, espacios, puntos o asteriscos): así se identifica el producto al cargar el ajuste
+const codExacto = v => v == null ? "" : typeof v === "number" ? cellStr(v) : String(v).replace(/[\r\n\t]/g, "");
+const codPlade = it => it ? (it.codP != null ? it.codP : it.cod) : "";
+// AMB: códigos que, sin ceros/espacios/símbolos, son de VARIOS productos de Plade (se pregunta cuál es).
+// EXA: código tal cual (código o barra, sin espacios a los lados) → productos con ese código exacto.
+let AMB = {}, EXA = {}, ELEGIDO = {};
 // Índice código escaneado → producto. La barra tiene prioridad; el CÓDIGO sirve para los productos sin barra.
 function construirIndice() {
-  IDX = {};
+  IDX = {}; AMB = {}; EXA = {};
   if (!S.inv) return;
   for (const k in S.inv.items) IDX[k] = k;
   for (const k in S.inv.items) { const b = normBC(S.inv.items[k].bc); if (b) IDX[b] = k; }
+  const grupos = {}, mete = (o, c, k) => { if (c) (o[c] = o[c] || new Set()).add(k); };
+  for (const k in S.inv.items) { const it = S.inv.items[k];
+    mete(grupos, normBC(it.cod), k); mete(grupos, normBC(it.bc), k);
+    mete(EXA, cellStr(it.cod).toUpperCase(), k); mete(EXA, cellStr(it.bc).toUpperCase(), k); mete(EXA, codPlade(it).toUpperCase(), k); }
+  for (const c in grupos) if (grupos[c].size > 1) AMB[c] = [...grupos[c]];
+  for (const c in EXA) EXA[c] = [...EXA[c]];
   // Lectores configurados para no enviar el dígito verificador: también se reconoce el código sin él
   for (const k in S.inv.items) { const d = String(S.inv.items[k].bc || "").replace(/\D/g, "");
     if ([8, 12, 13, 14].includes(d.length) && checksumOK(d)) { const s = normBC(d.slice(0, -1)); if (s && !IDX[s]) IDX[s] = k; } }
@@ -667,6 +690,28 @@ function variantesCodigo(code) {
   return [...new Set(out)];
 }
 const claveDe = code => { for (const c of variantesCodigo(code)) if (IDX[c]) return IDX[c]; return null; };
+// Todos los productos que pueden ser ese código. Si el código coincide EXACTO con uno solo, es ese;
+// si varios productos de Plade comparten el código (sin ceros/espacios/símbolos), se devuelven todos.
+function clavesDe(code) {
+  const s = limpiarCodigo(code), ex = EXA[s.toUpperCase()] || [];
+  if (ex.length === 1) return ex;
+  const al = (CN() || {}).alias || {};
+  for (const c of variantesCodigo(code)) {
+    if (al[c] && al[c].k && (item(al[c].k) || String(al[c].k).startsWith("?"))) return [al[c].k];
+    if (ELEGIDO[c] && item(ELEGIDO[c])) return [ELEGIDO[c]];
+    if (AMB[c]) return ex.length > 1 ? ex : AMB[c];
+    if (IDX[c]) return [IDX[c]];
+  }
+  return [];
+}
+// Producto de una fila de un reporte de Plade (ventas, movimientos, conteo importado): primero el código exacto
+function claveReporte(codRaw, bc) {
+  if (!S.inv) return null;
+  const c = codExacto(codRaw), ex = EXA[c.toUpperCase()] || EXA[cellStr(c).toUpperCase()] || [];
+  if (ex.length === 1) return ex[0];
+  if (ex.length > 1) { const e = ex.find(k => codPlade(item(k)) === c); if (e) return e; }
+  const n = normBC(c); return (item(n) && !AMB[n] && n) || claveDe(bc) || claveDe(c) || (item(n) && n) || null;
+}
 const item = k => (S.inv && S.inv.items[k]) || null;
 
 /* ---------- Lectura de reportes ---------- */
@@ -780,17 +825,23 @@ async function importar(modo, titulo, aceptar) {
 const col = (r, i) => i >= 0 ? r[i] : "";
 
 function construirInventario(imp) {
-  const {file, body, map: m, meta} = imp, items = {}; let dup = 0, unidades = 0;
+  const {file, body, map: m, meta} = imp, items = {}; let dup = 0, sep = 0, unidades = 0;
   for (const r of body) {
     const stRaw = col(r, m.stock); if (cellStr(stRaw) === "") continue;     // filas de totales / vacías
-    const cod = cellStr(col(r, m.cod)), bc = cellStr(col(r, m.bc));
-    const k = normBC(cod) || normBC(bc); if (!k) continue;
+    const codP = codExacto(col(r, m.cod)), cod = cellStr(codP), bc = cellStr(col(r, m.bc));
+    const k0 = normBC(cod) || normBC(bc); if (!k0) continue;
     const st = parseNum(stRaw); unidades += st;
+    // Solo se suman filas con el MISMO código exacto de Plade. Códigos que solo se parecen
+    // (0011 / 11, " 646824203120" / "646824203120", TER-001 / TER001) son productos distintos en Plade.
+    let k = k0;
+    for (let i = 2; items[k] && codPlade(items[k]) !== codP; i++) k = k0 + "~" + i;
     if (items[k]) { items[k].stock = r3(items[k].stock + st); dup++; if (!items[k].bc && bc) items[k].bc = bc; continue; }
+    if (k !== k0) sep++;
     items[k] = {cod, bc, desc: cellStr(col(r, m.desc)), stock: st, costo: m.costo >= 0 ? parseNum(r[m.costo]) : null};
+    if (codP !== cod) items[k].codP = codP;
   }
   return {archivo: file.name, t: meta.t || Date.now(), tReporte: !!meta.t, cargado: Date.now(), empresa: meta.empresa,
-          items, n: Object.keys(items).length, unidades: r3(unidades), dup};
+          items, n: Object.keys(items).length, unidades: r3(unidades), dup, sep};
 }
 function construirVentas(imp) {
   const {file, body, map: m, meta} = imp, ventas = {}, sinMatch = [], conExist = m.exist >= 0, exist = conExist ? {} : null; let total = 0;
@@ -799,7 +850,7 @@ function construirVentas(imp) {
     const cod = cellStr(col(r, m.cod)), bc = cellStr(col(r, m.bc));
     if (!normBC(cod) && !normBC(bc)) continue;                              // fila TOTAL
     const q = parseNum(qRaw); total += q;
-    const k = (item(normBC(cod)) && normBC(cod)) || claveDe(bc) || claveDe(cod);
+    const k = claveReporte(col(r, m.cod), bc);
     if (!k) { sinMatch.push({cod, bc, desc: cellStr(col(r, m.desc)), q, costo: m.costo >= 0 && cellStr(r[m.costo]) !== "" ? parseNum(r[m.costo]) : null}); continue; }
     ventas[k] = r3((ventas[k] || 0) + q);
     if (conExist && cellStr(r[m.exist]) !== "") exist[k] = parseNum(r[m.exist]);
@@ -829,7 +880,7 @@ function construirMovimientos(imp) {
     if (!normBC(cod) && !normBC(bc)) continue;                              // fila TOTAL
     if (m.estatus >= 0 && /ANUL/i.test(cellStr(r[m.estatus]))) { anuladas++; continue; }
     const t = fechaMov(col(r, m.t)); if (!t) { sinHora++; continue; }
-    const q = parseNum(qRaw), k = (item(normBC(cod)) && normBC(cod)) || claveDe(bc) || claveDe(cod);
+    const q = parseNum(qRaw), k = claveReporte(col(r, m.cod), bc);
     const mv = {k: k || null, cod, bc, q, t, tipo: m.tipo >= 0 ? cellStr(r[m.tipo]) : "", us: m.us >= 0 ? cellStr(r[m.us]) : "",
                 saldo: m.saldo >= 0 && cellStr(r[m.saldo]) !== "" ? parseNum(r[m.saldo]) : null};
     const id = [cod, bc, t, q, mv.saldo, mv.us].join("|"); if (vistos.has(id)) continue; vistos.add(id);
@@ -917,7 +968,7 @@ function renderProceso() {
   const u = S.inv, st = $("#invStatus");
   st.classList.toggle("on", !!u);
   st.innerHTML = u ? `✅ <b>${esc(u.archivo)}</b><br>Generado: <b>${fechaHora(u.t)}</b>${u.tReporte ? "" : " (hora de carga; el archivo no trae hora)"}<br>
-      ${u.n.toLocaleString("es-VE")} productos${u.ciego ? " · conteo a ciegas (sin existencias del sistema)" : ` · ${fmt(u.unidades)} unidades`}${u.dup ? ` · ${u.dup} códigos repetidos sumados` : ""}${SRV ? "<br>☁ En el servidor central: todos los teléfonos de la toma lo reciben" : ""}`
+      ${u.n.toLocaleString("es-VE")} productos${u.ciego ? " · conteo a ciegas (sin existencias del sistema)" : ` · ${fmt(u.unidades)} unidades`}${u.dup ? ` · ${u.dup} códigos repetidos sumados` : ""}${u.sep ? ` · ${u.sep} códigos parecidos de productos distintos (se pregunta al escanear)` : ""}${SRV ? "<br>☁ En el servidor central: todos los teléfonos de la toma lo reciben" : ""}`
     : SRV && !puede("cargar") ? "Aún no cargado. Se descarga solo cuando el administrador lo suba (necesitas conexión)." : "No cargado";
   $("#btnInv").textContent = u ? "📂 Reemplazar Reporte de Inventario" : "📂 Cargar Reporte de Inventario";
   $("#btnInv").hidden = SRV && !puede("cargar");
@@ -975,7 +1026,7 @@ $("#btnImpConteo").onclick = async () => {
     const bc = cellStr(col(r, m.bc)), cod = cellStr(col(r, m.cod)), q = parseNum(col(r, m.qty));
     if ((!normBC(bc) && !normBC(cod)) || !q) continue;
     const t = m.t >= 0 ? (Date.parse(cellStr(r[m.t])) || ahora) : ahora;
-    const k = (item(normBC(cod)) && normBC(cod)) || claveDe(bc) || "?" + normBC(bc);
+    const k = claveReporte(col(r, m.cod), bc) || "?" + normBC(bc || cod);
     registrarClave(k, bc || cod, q, "importado", t); n++; u += q;
   }
   S.cnt.log.sort((a, b) => a.t - b.t);
@@ -1002,17 +1053,33 @@ scanIn.addEventListener("keydown", e => {
   if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); procesarEntrada(scanIn.value); scanIn.value = ""; }
 });
 function procesarEntrada(v, origen) {
-  v = limpiarCodigo(v); if (!v || $("#dlgQty").open || $("#dlgNoEnc").open) return;
+  v = limpiarCodigo(v); if (!v || $("#dlgQty").open || $("#dlgNoEnc").open || $("#dlgAmb").open) return;
   if (AUDMODO && AUD()) return procesarAuditoria(v, origen || (scanIn.getAttribute("inputmode") === "none" ? "lector" : "teclado"));
   if (bloqueada()) return;
   const falta = listoParaContar(); if (falta) return toast(falta);
-  const k = claveDe(v), o = origen || (scanIn.getAttribute("inputmode") === "none" ? "lector" : "teclado");
+  const ks = clavesDe(v), k = ks[0] || claveDe(v), o = origen || (scanIn.getAttribute("inputmode") === "none" ? "lector" : "teclado");
   const pareceCodigo = !/\s/.test(v) && /\d/.test(v);
+  if (ks.length > 1) { elegirProducto(v, ks, kk => contar(kk, v, o + " · elegido")); return; }
   if (k) { contar(k, v, o); return; }
   // Código que no está en el inventario: antes de contarlo como sobrante se pregunta de qué producto se trata
   if (pareceCodigo) { if (S.inv) abrirNoEncontrado(v, o); else contar("?" + normBC(v), v, o); return; }
   $("#sNombre").value = v; buscarEscanear();
 }
+
+/* ---------- Código de varios productos de Plade: preguntar cuál es ---------- */
+let ambCtx = null;
+function elegirProducto(code, ks, fn) {
+  ambCtx = {code, fn}; feedback(false);
+  $("#ambCode").textContent = code;
+  const vs = verStock();
+  $("#ambList").innerHTML = ks.map(k => { const it = item(k) || {}, c = CN().conteo[k];
+    return `<li data-k="${esc(k)}"><div class="g"><div>${esc(it.desc || it.cod || k)}</div><small>Código Plade: <b style="font-family:ui-monospace,monospace;white-space:pre">${esc(codPlade(it))}</b>${it.bc && it.bc !== it.cod ? " · Barra " + esc(it.bc) : ""}${vs && it.stock != null ? ` · Existencia ${fmt(it.stock)}` : ""}${c != null ? ` · contado ${fmt(c)}` : ""}</small></div></li>`; }).join("");
+  $("#ambList").querySelectorAll("li[data-k]").forEach(li => li.onclick = () => {
+    const k = li.dataset.k, f = ambCtx && ambCtx.fn; for (const c of variantesCodigo(code)) ELEGIDO[c] = k;
+    ambCtx = null; $("#dlgAmb").close(); setTimeout(() => scanIn.focus(), 80); if (f) f(k); });
+  $("#dlgAmb").showModal();
+}
+$("#ambCancel").onclick = () => { ambCtx = null; $("#dlgAmb").close(); setTimeout(() => scanIn.focus(), 80); };
 
 /* ---------- Código no encontrado: sugerir el producto ---------- */
 // Códigos del inventario casi iguales al leído: una cifra distinta, dos cifras vecinas invertidas,
@@ -2275,7 +2342,8 @@ function lineasAjuste(tipo) {
     if (tipo === "SALIDA" && (x.est === "FALTANTE" || ($("#ajNC").checked && x.est === "NO_CONTADO"))) q = -x.dif;
     if (tipo === "ENTRADA" && x.est === "SOBRANTE") { if (x.noInv && !$("#ajNoInv").checked) continue; q = x.dif; }
     if (!(q > 0)) continue;
-    const cod = cellStr(x.cod) || cellStr(x.bc);
+    // Código principal EXACTO de Plade (con sus ceros, espacios, puntos o asteriscos), tal como está en el Reporte de Inventario
+    const cod = (item(x.k) && cellStr(codPlade(item(x.k))) ? codPlade(item(x.k)) : "") || cellStr(x.cod) || cellStr(x.bc);
     if (!cod) { sinCod.push(x); continue; }
     if (x.noInv) noInv.push(x);
     out.push({cod, q: r3(q), x});
@@ -2517,7 +2585,9 @@ function entrarModoAud() {
 }
 function salirModoAud() { AUDMODO = false; renderScan(); renderAuditoria(); toast("Saliste del modo auditoría"); }
 function procesarAuditoria(v, origen) {
-  const k = claveDe(v) || "?" + normBC(v), it = itemAud(k);
+  const ks = clavesDe(v), enCorte = ks.filter(x => itemAud(x));
+  if (enCorte.length > 1) return elegirProducto(v, enCorte, kk => modoManual() ? abrirCantidad(kk, v, origen, null, true) : sumarRecuento(kk, qty(), origen));
+  const k = enCorte[0] || ks[0] || claveDe(v) || "?" + normBC(v), it = itemAud(k);
   if (!it) {
     feedback(false);
     const p = item(k);
