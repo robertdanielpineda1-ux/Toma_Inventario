@@ -48,6 +48,22 @@ CREATE TABLE IF NOT EXISTS conteos (
 CREATE TABLE IF NOT EXISTS auditoria (id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER, u TEXT, accion TEXT, detalle TEXT);
 CREATE TABLE IF NOT EXISTS sedes (nombre TEXT PRIMARY KEY, claves TEXT, activa INTEGER NOT NULL DEFAULT 1, orden INTEGER, creado INTEGER);
 `);
+db.exec("CREATE TABLE IF NOT EXISTS config (k TEXT PRIMARY KEY, v TEXT, act INTEGER, por TEXT)");
+// Productos que no son mercancía (activos fijos, servicios, bolsas): no entran al faltante, a los factores ni a los ajustes de Plade.
+// Cada regla: v = código exacto, o prefijo si pre (solo códigos internos de hasta 8 caracteres, no códigos de barras); g = grupo con que se reportan aparte.
+const EXCL_INICIAL = [{ v: "150", pre: true, g: "Activos fijos" }, { v: "N/A", g: "Servicios (Cashea)" },
+  { v: "BB3", g: "Bolsas" }, { v: "BB4", g: "Bolsas" }, { v: "BB5", g: "Bolsas" }, { v: "BB6", g: "Bolsas" },
+  { v: "D1KM", g: "Delivery" }, { v: "DMINI", g: "Delivery" }, { v: "DELIVERY GRATIS", g: "Delivery" }];
+if (!db.prepare("SELECT 1 FROM config WHERE k = 'exclusion'").get()) db.prepare("INSERT INTO config (k, v, act, por) VALUES ('exclusion', ?, ?, '')").run(JSON.stringify(EXCL_INICIAL), Date.now());
+const exclusion = () => J(db.prepare("SELECT v FROM config WHERE k = 'exclusion'").get()?.v) || [];
+const normCod = s => String(s ?? "").trim().toUpperCase();
+function grupoExcluido(reglas, it) {
+  if (!it) return null;
+  const cs = [it.cod, it.codP, it.bc].map(normCod).filter(Boolean);
+  for (const r of reglas) { const v = normCod(r.v); if (!v) continue;
+    if (r.pre ? cs.some(c => c.length <= 8 && c.startsWith(v)) : cs.includes(v)) return r.g || "Excluido"; }
+  return null;
+}
 // Diferencia de hora de cada teléfono con el servidor (ms, servidor − teléfono), la informa el teléfono al subir su conteo
 if (!db.prepare("PRAGMA table_info(conteos)").all().some(c => c.name === "reloj")) db.exec("ALTER TABLE conteos ADD COLUMN reloj REAL");
 // Catálogo inicial de sedes (claves = palabras que identifican la sede en los reportes de Plade)
@@ -258,7 +274,7 @@ function tomaPublica(req, t) {
     meta: { cerrada: m.cerrada || null, historial: m.historial || [], tol: m.tol ?? null, zonas: m.zonas || {}, ...auditoriaPara(req, t, m) }, meta_ver: t.meta_ver,
     inv_ver: t.inv_ver, inv_stock: stock, inv: r ? { archivo: r.archivo, t: r.t, n: r.n, empresa: r.empresa, ...(stock ? { unidades: r.unidades } : {}) } : null,
     cortes_ver: puedeCortes(req, t) ? t.cortes_ver : null, n_cortes: cortes.length,
-    conteo: { usuarios: c.usuarios, equipos: c.equipos, lect: c.lect } };
+    conteo: { usuarios: c.usuarios, equipos: c.equipos, lect: c.lect }, excl: exclusion() };
 }
 /* ---------- Sedes (catálogo central) ---------- */
 const palabrasSede = t => String(t || "").split("·")[0].toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9 ]/g, " ")
@@ -289,6 +305,16 @@ api.delete("/sedes/:nombre", auth, need("usuarios"), (req, res) => {
   res.json({ ok: true, desactivada: !!usada });
 });
 
+// Lista de exclusión (la edita quien administra usuarios; todos los teléfonos la reciben con la toma)
+api.get("/config/exclusion", auth, (req, res) => res.json({ reglas: exclusion() }));
+api.put("/config/exclusion", auth, need("usuarios"), (req, res) => {
+  const l = req.body?.reglas;
+  if (!Array.isArray(l) || l.length > 500) return res.status(400).json({ error: "Lista no válida" });
+  const reglas = l.map(r => ({ v: String(r?.v ?? "").trim().slice(0, 40), ...(r?.pre ? { pre: true } : {}), g: String(r?.g ?? "").trim().slice(0, 60) || "Excluido" })).filter(r => r.v);
+  db.prepare("INSERT INTO config (k, v, act, por) VALUES ('exclusion', ?, ?, ?) ON CONFLICT (k) DO UPDATE SET v = excluded.v, act = excluded.act, por = excluded.por").run(JSON.stringify(reglas), now(), req.user.u);
+  audit(req.user.u, "cambió la lista de exclusión", reglas.map(r => r.v + (r.pre ? "*" : "") + "=" + r.g).join(", "));
+  res.json({ reglas });
+});
 api.get("/tomas", auth, (req, res) => {
   const l = db.prepare("SELECT * FROM tomas ORDER BY fecha DESC, sede").all().filter(t => accesible(req, t));
   res.json({ tomas: l.map(t => tomaPublica(req, t)), user: usuarioPublico(req.user) });
@@ -381,7 +407,7 @@ function guardarMeta(req, res, t, nuevo, base, grant) {
   if (nuevo.tol != null && Number(nuevo.tol) > 0 && (puedeDif(req, t) || req.perm.cerrar)) m.tol = Number(nuevo.tol);
   // Zona (depósito / piso de venta) asignada a las lecturas sin zona de cada teléfono ("usuario|equipo")
   if (nuevo.zonas && typeof nuevo.zonas === "object" && (puedeDif(req, t) || req.perm.cerrar)) {
-    const z = {}; for (const [k, v] of Object.entries(nuevo.zonas).slice(0, 200)) if (v === "dep" || v === "piso") z[String(k).slice(0, 120)] = v;
+    const z = {}; for (const [k, v] of Object.entries(nuevo.zonas).slice(0, 200)) if (v === "dep" || v === "piso" || v === "caja") z[String(k).slice(0, 120)] = v;
     if (JSON.stringify(z) !== JSON.stringify(m.zonas || {})) { m.zonas = z; audit(req.user.u, "asignó zonas", `${t.id}: ${JSON.stringify(z)}`); }
   }
   // Corte de auditoría: lo genera quien ve resultados y existencias (administrador, auditor, gerente con la toma cerrada)
@@ -458,25 +484,29 @@ api.get("/tomas/:id/consolidado", auth, need("equipo"), (req, res) => {
   // Zonas: cada lectura es del depósito o del piso de venta (la suya, o la asignada a su teléfono)
   const zonasDev = metaDe(t).zonas || {}, Z = {}; let tFinPiso = 0;
   const recuentos = {};   // recuentos de auditoría de todos los teléfonos (el más reciente por producto)
+  // Códigos desconocidos que alguien corrigió en la app ("?código" → producto): se cuentan como ese producto
+  const AL = {}; for (const f of filas) { const cnt = J(f.data); for (const [n, a] of Object.entries(cnt?.alias || {})) if (a && a.k && !String(a.k).startsWith("?") && (!AL[n] || (a.t || 0) > AL[n].t)) AL[n] = { k: a.k, t: a.t || 0 }; }
+  const mk = k => k && k[0] === "?" && AL[k.slice(1)] ? AL[k.slice(1)].k : k;
   const usuarios = filas.map(f => { const cnt = J(f.data) || { conteo: {}, log: [] };
     for (const [k, r] of Object.entries(cnt.recuento || {})) if (r && (!recuentos[k] || r.t > recuentos[k].t)) recuentos[k] = r;
-    for (const k in cnt.conteo) { const q = Number(cnt.conteo[k]) || 0; contado[k] = r3((contado[k] || 0) + q); (por[k] = por[k] || {})[f.u] = r3((por[k][f.u] || 0) + q); }
+    for (const k0 in cnt.conteo) { const k = mk(k0), q = Number(cnt.conteo[k0]) || 0; contado[k] = r3((contado[k] || 0) + q); (por[k] = por[k] || {})[f.u] = r3((por[k][f.u] || 0) + q); }
     Object.assign(raw, cnt.raw || {});
-    for (const l of cnt.log) { if (!(l.k in t1) || l.t < t1[l.k]) t1[l.k] = l.t; if (!(l.k in t2) || l.t > t2[l.k]) t2[l.k] = l.t;
+    for (const l0 of cnt.log) { const l = l0.k && l0.k[0] === "?" ? { ...l0, k: mk(l0.k) } : l0; if (!(l.k in t1) || l.t < t1[l.k]) t1[l.k] = l.t; if (!(l.k in t2) || l.t > t2[l.k]) t2[l.k] = l.t;
       const z = l.z || zonasDev[f.u + "|" + f.device] || "nul", o = (Z[l.k] = Z[l.k] || {}), g = o[z] || (o[z] = { q: 0, t1: l.t, t2: l.t });
-      g.q = r3(g.q + (Number(l.q) || 0)); g.t1 = Math.min(g.t1, l.t); g.t2 = Math.max(g.t2, l.t); if (z === "piso") tFinPiso = Math.max(tFinPiso, l.t); }
+      g.q = r3(g.q + (Number(l.q) || 0)); g.t1 = Math.min(g.t1, l.t); g.t2 = Math.max(g.t2, l.t); if (z === "piso" || z === "caja") tFinPiso = Math.max(tFinPiso, l.t); }
     const ultLect = cnt.log.reduce((a, l) => Math.max(a, l.t || 0), 0) || null;
     return { u: f.u, nombre: f.nombre, device: f.device, lect: f.lect, prod: f.prod, unidades: f.unidades, act: f.act, reloj: f.reloj, ultLect }; });
-  const out = [];
+  const out = [], reglas = exclusion();
   for (const k of new Set([...Object.keys(items), ...Object.keys(contado)])) {
     const it = items[k], fue = k in contado;
     const x = { k, cod: it ? it.cod : "", bc: it ? it.bc : (raw[k] || k.replace(/^\?/, "")), desc: it ? it.desc : "SIN EXISTENCIA EN SISTEMA",
       contado: fue ? contado[k] : null, por: por[k] || {}, t1: t1[k] || null, t2: t2[k] || null, enInv: !!it };
+    const ex = grupoExcluido(reglas, it); if (ex) x.excl = ex;
     const zz = Z[k] || {};
-    if (fue) { x.cDep = zz.dep ? zz.dep.q : 0; x.cPiso = zz.piso ? zz.piso.q : 0; x.cSin = zz.nul ? zz.nul.q : 0; }
-    // Hora contra la que se compara: la de su lectura en el piso; si solo se contó en depósito, el fin del conteo del piso
-    let ta = x.t1, tb = x.t2;
-    if (fue && !zz.nul && zz.piso) { ta = zz.piso.t1; tb = zz.piso.t2; x.base = "piso"; }
+    if (fue) { x.cDep = zz.dep ? zz.dep.q : 0; x.cPiso = zz.piso ? zz.piso.q : 0; x.cCaja = zz.caja ? zz.caja.q : 0; x.cSin = zz.nul ? zz.nul.q : 0; }
+    // Hora contra la que se compara: la de su lectura en el piso o en las cajas; si solo se contó en depósito, el fin del conteo del piso
+    let ta = x.t1, tb = x.t2; const vta = [zz.piso, zz.caja].filter(Boolean);
+    if (fue && !zz.nul && vta.length) { ta = Math.min(...vta.map(g => g.t1)); tb = Math.max(...vta.map(g => g.t2)); x.base = "piso"; }
     else if (fue && !zz.nul && zz.dep && tFinPiso) { ta = tb = tFinPiso; x.base = "fin"; x.soloDep = true; }
     else if (fue) x.base = "lect";
     if (stock) { x.stock = it ? it.stock : 0; x.costo = it && it.costo != null ? it.costo : null; }

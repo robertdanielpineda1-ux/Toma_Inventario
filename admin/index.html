@@ -151,6 +151,13 @@ select#nSede{width:100%}
       <div class="row"><div style="flex:1;min-width:240px"><label class="f">Nueva sede (nombre · ciudad)</label><input id="sNueva" placeholder="Ej.: Farmacia Nueva · Valencia" style="width:100%"></div><button class="btn" id="sAgregar">➕ Agregar sede</button></div>
       <div class="tw" style="margin-top:12px;max-height:none"><table><thead><tr><th>Sede</th><th class="hide-m">Palabras para reconocer el reporte de Plade</th><th>Uso</th><th></th></tr></thead><tbody id="tSedes"></tbody></table></div>
     </div>
+    <div class="card">
+      <h2>Productos que no son mercancía</h2>
+      <div class="mut" style="margin-bottom:10px">Activos fijos, servicios, bolsas… Se cuentan si están en el inventario, pero <b>no entran al faltante, al sobrante, a los factores ni a los archivos de ajuste de Plade</b>: se reportan aparte. Aplica a todas las sedes.<br>
+        Una regla por línea: <code>código | grupo</code>. Para un prefijo, termina el código con <code>*</code> (ej.: <code>150* | Activos fijos</code>); los prefijos solo aplican a códigos internos de hasta 8 caracteres, nunca a códigos de barras.</div>
+      <textarea id="exReglas" rows="9" style="width:100%;font-family:ui-monospace,monospace;font-size:14px;padding:10px;border:1px solid var(--br);border-radius:9px"></textarea>
+      <div class="row" style="margin-top:8px"><button class="btn" id="exGuardar">💾 Guardar lista</button><span class="mut" id="exInfo"></span></div>
+    </div>
   </section>
 
   <section id="v-auditoria" hidden>
@@ -282,7 +289,22 @@ async function cargarSedes() {
   $("#nSede").innerHTML = `<option value="">— Elige la sede —</option>` + SEDES_SRV.map(s => `<option value="${esc(s.nombre)}">${esc(s.nombre)}</option>`).join("");
   if (SEDES_SRV.some(s => s.nombre === prev)) $("#nSede").value = prev;
 }
+const reglasTxt = l => l.map(r => `${r.v}${r.pre ? "*" : ""} | ${r.g}`).join("\n");
+async function pintarExclusion() {
+  try { $("#exReglas").value = reglasTxt((await api("config/exclusion")).reglas); $("#exInfo").textContent = ""; } catch (e) { toast(e.message); }
+}
+$("#exGuardar").onclick = async () => {
+  const reglas = [], malas = [];
+  for (const ln of $("#exReglas").value.split("\n")) { const s = ln.trim(); if (!s) continue;
+    const [c, g] = s.split("|").map(x => (x || "").trim()); if (!c) { malas.push(s); continue; }
+    const pre = c.endsWith("*"), v = pre ? c.slice(0, -1).trim() : c; if (!v) { malas.push(s); continue; }
+    reglas.push({v, pre, g: g || "Excluido"}); }
+  if (malas.length) return toast("Revisa estas líneas: " + malas.join(" · "));
+  if (!confirm(`¿Guardar ${reglas.length} regla(s)? Cambia los resultados de todas las tomas (los teléfonos la reciben al sincronizar).`)) return;
+  try { $("#exReglas").value = reglasTxt((await api("config/exclusion", {method: "PUT", body: {reglas}})).reglas); $("#exInfo").textContent = "✓ Guardada"; } catch (e) { toast(e.message); }
+};
 async function pintarCatalogo() {
+  pintarExclusion();
   let l; try { l = (await api("sedes?todas=1")).sedes; } catch (e) { return toast(e.message); }
   const usu = new Map(); for (const u of USUARIOS.length ? USUARIOS : (puede("usuarios") ? (await api("users")).users : [])) for (const s of u.sedes || []) usu.set(s, (usu.get(s) || 0) + 1);
   $("#tSedes").innerHTML = l.map(s => `<tr><td><b>${esc(s.nombre)}</b>${s.activa ? "" : ' <span class="tag bad">Inactiva</span>'}</td><td class="hide-m mut">${esc(s.claves.join(", "))}</td>
@@ -348,7 +370,7 @@ $("#volver").onclick = () => ver("tomas");
 
 /* ---------- Detalle / consolidado ---------- */
 let D = null, FILTRO = "CONT";
-const ESTADO = {OK: ["Cuadra", "ok"], FALTANTE: ["Faltante", "bad"], SOBRANTE: ["Sobrante", "sob"], NO_CONTADO: ["No contado", "warn"], SIN_EXISTENCIA: ["Sin existencia", ""], NOINV: ["No está en inventario", "sob"], CONTADO: ["Contado", ""]};
+const ESTADO = {OK: ["Cuadra", "ok"], FALTANTE: ["Faltante", "bad"], SOBRANTE: ["Sobrante", "sob"], NO_CONTADO: ["No contado", "warn"], SIN_EXISTENCIA: ["Sin existencia", ""], NOINV: ["No está en inventario", "sob"], CONTADO: ["Contado", ""], EXCLUIDO: ["No es mercancía", ""]};
 function evaluar(x, d) {
   // Igual que la app. Con Movimiento de Inventario: teórico = saldo a la hora de la lectura en el piso de venta (el servidor ya lo calcula por zona).
   // Con Items Facturados (formato anterior): rango entre la existencia final y la inicial.
@@ -365,6 +387,8 @@ function evaluar(x, d) {
   else if (x.contado > hi) { x.dif = r3(x.contado - hi); x.est = "SOBRANTE"; }
   else { x.dif = 0; x.est = "OK"; }
   x.valor = x.costo != null && x.dif ? r3(x.dif * x.costo) : null;
+  // Lista de exclusión: no entra al faltante ni al sobrante; se reporta aparte
+  if (x.excl && x.est !== "SIN_EXISTENCIA") { x.estOrig = x.est; x.est = "EXCLUIDO"; }
   return x;
 }
 async function cargarToma(silencioso) {
@@ -388,6 +412,7 @@ async function cargarToma(silencioso) {
     k.push(["Cuadran", fmt(ok.length), "ok"], ["Faltantes", `${fmt(fal.length)} · ${fmt(-fal.reduce((a, x) => a + x.dif, 0))} und${v(fal)}`, "bad"],
       ["Sobrantes", `${fmt(sob.length)} · ${fmt(sob.reduce((a, x) => a + x.dif, 0))} und${v(sob)}`, "sob"], ["Con existencia sin contar", fmt(nc.length), "warn"],
       ["Exactitud de lo contado", cont.length ? Math.round(ok.length / cont.length * 100) + " %" : "—"]);
+    const ex = cuenta("EXCLUIDO"); if (ex.length) k.push(["No es mercancía (aparte)", `${fmt(ex.length)}${v(ex)}`]);
   }
   $("#dKpis").innerHTML = k.map(([a, b, c]) => `<div class="kpi ${c || ""}"><b>${b}</b><span>${a}</span></div>`).join("");
   $("#dNota").innerHTML = !D.stock ? "Tu usuario no tiene permiso para ver la existencia del sistema en esta toma." :
@@ -441,10 +466,10 @@ $("#dAudXls").onclick = async () => {
   const wb = X.utils.book_new(); X.utils.book_append_sheet(wb, ws, "Auditoría");
   const t = D.toma; X.writeFile(wb, `Auditoria_${t.sede.split("·")[0].trim().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^A-Za-z0-9]+/g, "_")}_${t.fecha}.xlsx`);
 };
-const CHIPS = () => D && D.stock ? [["CONT", "Contados"], ["DIF", "Con diferencia"], ["FALTANTE", "Faltantes"], ["SOBRANTE", "Sobrantes"], ["NO_CONTADO", "No contados"], ["OK", "Cuadran"], ["ALL", "Todos"]]
+const CHIPS = () => D && D.stock ? [["CONT", "Contados"], ["DIF", "Con diferencia"], ["FALTANTE", "Faltantes"], ["SOBRANTE", "Sobrantes"], ["NO_CONTADO", "No contados"], ["OK", "Cuadran"], ...(D.filas.some(x => x.est === "EXCLUIDO") ? [["EXCLUIDO", "No es mercancía"]] : []), ["ALL", "Todos"]]
   : [["CONT", "Contados"], ["NO_CONTADO", "No contados"], ["ALL", "Todos"]];
 const FILTROS = {CONT: x => x.contado != null, DIF: x => ["FALTANTE", "SOBRANTE", "NOINV"].includes(x.est), FALTANTE: x => x.est === "FALTANTE", SOBRANTE: x => x.est === "SOBRANTE" || x.est === "NOINV",
-  NO_CONTADO: x => x.est === "NO_CONTADO", OK: x => x.est === "OK", ALL: x => x.est !== "SIN_EXISTENCIA"};
+  NO_CONTADO: x => x.est === "NO_CONTADO", OK: x => x.est === "OK", EXCLUIDO: x => x.est === "EXCLUIDO", ALL: x => x.est !== "SIN_EXISTENCIA"};
 $("#dBuscar").oninput = () => pintarTabla();
 function filasVista() {
   const q = $("#dBuscar").value.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").split(/\s+/).filter(Boolean);
@@ -488,7 +513,7 @@ $("#dExcel").onclick = async () => {
   const head = ["Código", "Código de barras", "Descripción", ...(D.stock ? ["Existencia sistema", ...(mov ? ["Vendido que afecta", "Teórico al contar"] : conFinal ? ["Existencia final"] : []), "Costo"] : []), "Contado", "Contado depósito", "Contado piso",
     ...(D.stock ? ["Diferencia", "Valor diferencia", "Estado"] : []), "Primera lectura", "Última lectura", ...(mov ? ["Hora del teórico"] : []), ...us.map(u => "Contado por " + nom[u])];
   const filas = D.filas.filter(x => x.est !== "SIN_EXISTENCIA").map(x => [x.cod, x.bc, x.desc, ...(D.stock ? [x.stock, ...(mov ? [x.vend || "", x.teo || ""] : conFinal ? [x.final] : []), x.costo] : []), x.contado ?? "", x.cDep || x.cPiso ? x.cDep : "", x.cDep || x.cPiso ? x.cPiso : "",
-    ...(D.stock ? [x.dif ?? "", x.valor ?? "", ESTADO[x.est][0] + (x.soloDep ? " · solo en depósito" : "")] : []), x.t1 ? new Date(x.t1) : "", x.t2 ? new Date(x.t2) : "", ...(mov ? [x.tRef ? new Date(x.tRef) : ""] : []), ...us.map(u => x.por[u] ?? "")]);
+    ...(D.stock ? [x.dif ?? "", x.valor ?? "", ESTADO[x.est][0] + (x.excl ? ` · ${x.excl}${x.estOrig ? " (" + ESTADO[x.estOrig][0].toLowerCase() + ")" : ""}` : "") + (x.soloDep ? " · solo en depósito" : "")] : []), x.t1 ? new Date(x.t1) : "", x.t2 ? new Date(x.t2) : "", ...(mov ? [x.tRef ? new Date(x.tRef) : ""] : []), ...us.map(u => x.por[u] ?? "")]);
   const X = window.XLSX, wb = X.utils.book_new(), ws = X.utils.aoa_to_sheet([head, ...filas], {cellDates: true});
   ws["!cols"] = head.map((h, i) => ({wch: i === 2 ? 46 : Math.max(11, h.length + 2)}));
   X.utils.book_append_sheet(wb, ws, "Consolidado");
