@@ -571,11 +571,34 @@ dialog .ft{padding:10px 14px;display:flex;gap:8px;border-top:1px solid var(--br)
 <script src="lib/xlsx.bundle.js" defer></script>
 <script>
 "use strict";
-const VERSION = "15.9";
+const VERSION = "16.0";
 // Modo servidor: la app se sirve desde el servidor central (config.js define TI_API). Sin él funciona como antes, solo local.
 try { if (typeof window.TI_API === "string") localStorage.setItem("TI_API", window.TI_API); else window.TI_API = localStorage.getItem("TI_API") || undefined; } catch (e) {}
 const SRV = typeof window.TI_API === "string" && location.protocol.startsWith("http");
 const API = SRV ? new URL(window.TI_API.replace(/\/?$/, "/"), location.href).href : "";
+/* Hora del teléfono: en cada sincronización se mide la diferencia con la hora del servidor (off = servidor − teléfono).
+   Las lecturas y recuentos se registran con la hora corregida (t) y conservan la del teléfono (tl) si difiere. */
+let RELOJ = null; try { RELOJ = JSON.parse(localStorage.getItem("reloj") || "null"); } catch (e) {}
+const RELOJ_AVISO = 2 * 60e3, RELOJ_BLOQ = 10 * 60e3;
+const offReloj = () => SRV && RELOJ ? RELOJ.off : 0;
+const ahora = () => Date.now() + offReloj();
+function relojTxt(ms) {
+  const s = Math.round(Math.abs(ms) / 1000), m = Math.floor(s / 60), h = Math.floor(m / 60);
+  return (h ? `${h} h ${m % 60} min` : m ? `${m} min ${s % 60} s` : `${s} s`) + (ms > 0 ? " atrasada" : " adelantada");
+}
+function medirReloj(off) {
+  const antes = RELOJ ? RELOJ.off : 0; off = Math.round(off);
+  RELOJ = {off: Math.abs(off) < 1500 ? 0 : off, med: Date.now()};
+  try { localStorage.setItem("reloj", JSON.stringify(RELOJ)); } catch (e) {}
+  const nivel = o => Math.abs(o) > RELOJ_BLOQ ? 2 : Math.abs(o) > RELOJ_AVISO ? 1 : 0;
+  if (nivel(antes) !== nivel(RELOJ.off)) setTimeout(() => { try { renderScan(); } catch (e) {} }, 0);
+}
+// Antes de contar: con la hora muy desfasada no se acepta la lectura (hay que corregir la hora del teléfono)
+function relojOk() {
+  const o = offReloj(); if (Math.abs(o) <= RELOJ_BLOQ) return true;
+  feedback(false); toast(`⛔ La hora de este teléfono está ${relojTxt(o)}. Ajusta fecha y hora en "automática" y vuelve a abrir la app.`);
+  return false;
+}
 const $ = s => document.querySelector(s);
 const r3 = n => Math.round(n * 1000) / 1000;
 const fmt = n => (n == null || n === "") ? "—" : r3(n).toLocaleString("es-VE");
@@ -584,6 +607,16 @@ const fechaHora = t => t ? new Date(t).toLocaleString("es-VE", {day:"2-digit", m
 const hora = t => t ? new Date(t).toLocaleTimeString("es-VE", {hour:"2-digit", minute:"2-digit"}) : "";
 const fecha = t => t ? new Date(t).toLocaleDateString("es-VE", {day:"2-digit", month:"2-digit", year:"numeric"}) : "";
 const mismoDia = (a, b) => new Date(a).toDateString() === new Date(b).toDateString();
+// "7:30 am", "7:30 p. m.", "19:30", "7" → hora de ese día (AAAA-MM-DD); null si no es válida
+function horaDelDia(txt, dia) {
+  const m = String(txt || "").trim().toLowerCase().replace(/\s+/g, " ").match(/^(\d{1,2})(?:[:.h](\d{2}))?\s*(a\.?\s?m\.?|p\.?\s?m\.?)?$/);
+  if (!m || !/^\d{4}-\d{2}-\d{2}$/.test(dia || "")) return null;
+  let h = +m[1]; const mi = +(m[2] || 0), ap = m[3] ? m[3][0] : "";
+  if (mi > 59 || h > 23 || (ap && (h < 1 || h > 12))) return null;
+  if (ap === "p" && h < 12) h += 12; if (ap === "a" && h === 12) h = 0;
+  const [y, mo, d] = dia.split("-").map(Number);
+  return new Date(y, mo - 1, d, h, mi).getTime();
+}
 
 /* ---------- Almacenamiento (IndexedDB) ---------- */
 const DB = {
@@ -893,6 +926,11 @@ function construirMovimientos(imp) {
              n: movs.length, total: r3(movs.reduce((a, x) => a + x.q, 0)), sinHora, anuladas,
              desde: movs.length ? movs[0].t : null, hasta: tMax};
   v.vend = r3(-movs.filter(x => x.k && S.inv && x.t > S.inv.t).reduce((a, x) => a + x.q, 0));
+  // Primera y última hora de cada usuario/caja: sirve para detectar una caja o un equipo con la hora mal
+  const pu = {};
+  for (const x of movs) { const u = x.us || "(sin usuario)", o = pu[u] || (pu[u] = {n: 0, prim: x.t, ult: x.t, fut: 0});
+    o.n++; o.prim = Math.min(o.prim, x.t); o.ult = Math.max(o.ult, x.t); if (v.tReporte && x.t > v.t + 2 * 60e3) o.fut++; }
+  v.porUs = pu; v.futuros = Object.values(pu).reduce((a, o) => a + o.fut, 0);
   return v;
 }
 // Todos los movimientos cargados (sin repetir), agrupados por producto y ordenados por hora
@@ -967,7 +1005,7 @@ function renderProceso() {
   $("#inResp").disabled = cerrada(); $("#btnInv").disabled = cerrada() || !puede("cargar"); $("#btnImpConteo").disabled = cerrada();
   const u = S.inv, st = $("#invStatus");
   st.classList.toggle("on", !!u);
-  st.innerHTML = u ? `✅ <b>${esc(u.archivo)}</b><br>Generado: <b>${fechaHora(u.t)}</b>${u.tReporte ? "" : " (hora de carga; el archivo no trae hora)"}<br>
+  st.innerHTML = u ? `✅ <b>${esc(u.archivo)}</b><br>Generado: <b>${fechaHora(u.t)}</b>${u.tManual ? " (hora indicada al cargar; el archivo no la trae)" : u.tReporte ? "" : " (hora de carga; el archivo no trae hora)"}<br>
       ${u.n.toLocaleString("es-VE")} productos${u.ciego ? " · conteo a ciegas (sin existencias del sistema)" : ` · ${fmt(u.unidades)} unidades`}${u.dup ? ` · ${u.dup} códigos repetidos sumados` : ""}${u.sep ? ` · ${u.sep} códigos parecidos de productos distintos (se pregunta al escanear)` : ""}${SRV ? "<br>☁ En el servidor central: todos los teléfonos de la toma lo reciben" : ""}`
     : SRV && !puede("cargar") ? "Aún no cargado. Se descarga solo cuando el administrador lo suba (necesitas conexión)." : "No cargado";
   $("#btnInv").textContent = u ? "📂 Reemplazar Reporte de Inventario" : "📂 Cargar Reporte de Inventario";
@@ -987,6 +1025,18 @@ $("#btnInv").onclick = async () => {
   const imp = await importar("inventario", "Reporte de Inventario"); if (!imp) return;
   const inv = construirInventario(imp);
   if (!inv.n) return toast("No se encontraron productos en el archivo");
+  // Sin hora en el archivo: se pide la hora en que se exportó de Plade (la de carga dejaría fuera las ventas entre la exportación y la carga)
+  while (!inv.tReporte) {
+    const r = prompt(`El Reporte de Inventario no trae la hora en que se generó.\n\nEscribe la hora en que se exportó de Plade el ${fechaISO(TOMA.fecha)} (ejemplo: 7:30 am o 19:30).\n\nLas ventas se descuentan a partir de esa hora.`, "");
+    if (r === null) {
+      if (confirm(`¿Usar la hora de carga (${hora(Date.now())})?\n\nNo se recomienda: las ventas entre la exportación del reporte y este momento contarían como faltante.`)) break;
+      return;
+    }
+    const t = horaDelDia(r, TOMA.fecha);
+    if (!t) toast("Hora no válida. Ejemplos: 7:30 am, 19:30");
+    else if (t > ahora() + 5 * 60e3) toast("Esa hora todavía no ha pasado");
+    else { inv.t = t; inv.tReporte = true; inv.tManual = true; }
+  }
   // Que el reporte corresponda a la sede y la fecha de esta toma
   if (inv.tReporte && diaISO(inv.t) !== TOMA.fecha &&
       !confirm(`El Reporte de Inventario es del ${fecha(inv.t)} y esta toma es del ${fechaISO(TOMA.fecha)}.\n\n¿Cargarlo de todas formas?`)) return;
@@ -1143,7 +1193,7 @@ $("#dlgNoEnc").addEventListener("cancel", () => { neCtx = null; setTimeout(() =>
 // Modo de conteo: +1 (o la cantidad indicada) por lectura, o escribir la cantidad
 const modoManual = () => $("#modoManual").checked;
 function contar(k, bc, origen, despues) {
-  if (!zonaOk()) return;
+  if (!zonaOk() || !relojOk()) return;
   if (modoManual()) return abrirCantidad(k, bc, origen, despues);
   registrarClave(k, bc, qty(), origen); if (despues) despues();
 }
@@ -1252,11 +1302,12 @@ $("#zDep").onclick = () => elegirZona("dep");
 $("#zPiso").onclick = () => elegirZona("piso");
 function registrarClave(k, bcLeido, q, origen, t) {
   if (cerrada()) { if (t == null) bloqueada(); return; }
-  if (t == null && !zonaOk()) return;
+  if (t == null && (!zonaOk() || !relojOk())) return;
   const c = S.cnt, silencioso = t != null;
   c.conteo[k] = r3((c.conteo[k] || 0) + q);
   if (!item(k)) c.raw[k] = cellStr(bcLeido);
-  const lec = {id: ++c.seq, t: t || Date.now(), k, bc: cellStr(bcLeido), q, o: origen || "", us: USER ? USER.u : ""};
+  const lec = {id: ++c.seq, t: t || ahora(), k, bc: cellStr(bcLeido), q, o: origen || "", us: USER ? USER.u : ""};
+  if (t == null && offReloj()) lec.tl = Date.now();   // hora que marcaba el teléfono
   if (c.zona) lec.z = c.zona;
   c.log.push(lec);
   if (silencioso) return;
@@ -1278,9 +1329,12 @@ function renderScan() {
   if (pintarModoAud()) return;
   const c = S.cnt, k = c.last, falta = cerrada() ? `🔒 Toma cerrada el ${fechaHora(S.meta.cerrada.t)}: solo consulta. Para seguir contando, reábrela con contraseña desde Cierre.`
     : listoParaContar() || (c.zona ? "" : "Indica dónde cuenta este teléfono (📦 Depósito o 🛒 Piso de venta) antes de escanear.");
+  const o = offReloj(), rel = cerrada() ? "" : Math.abs(o) > RELOJ_BLOQ ? `⛔ La hora de este teléfono está ${relojTxt(o)}: no se puede contar hasta corregirla (Ajustes → Fecha y hora → automática).`
+    : Math.abs(o) > RELOJ_AVISO ? `⚠ La hora de este teléfono está ${relojTxt(o)}. La app la corrige con la hora del servidor, pero conviene poner fecha y hora en automática.` : "";
   $("#zDep").className = "btn " + (c.zona === "dep" ? "" : "sec"); $("#zPiso").className = "btn " + (c.zona === "piso" ? "" : "sec");
   $("#zonaInfo").textContent = (c.zona ? `Las lecturas nuevas se marcan como ${ZONAS[c.zona]}.` : "Elige una opción para empezar.") + (SRV ? ` · Código de este teléfono: ${codTel(miDev())}` : "");
-  $("#scanWarn").hidden = !falta; $("#scanWarn").textContent = falta; $("#scanWarn").className = cerrada() ? "lockbanner" : "warnbox";
+  const aviso = [falta, rel].filter(Boolean).join("\n");
+  $("#scanWarn").hidden = !aviso; $("#scanWarn").textContent = aviso; $("#scanWarn").style.whiteSpace = "pre-line"; $("#scanWarn").className = cerrada() ? "lockbanner" : "warnbox";
   if (k) { const it = item(k);
     $("#lDesc").innerHTML = it ? esc(it.desc || "(sin descripción)") : `<span class="tag">SIN EXISTENCIA EN SISTEMA · se marcará sobrante</span>`;
     $("#lBc").textContent = it ? [it.bc, it.cod && it.cod !== it.bc ? "Cód. " + it.cod : ""].filter(Boolean).join(" · ") : (c.raw[k] || k);
@@ -1638,6 +1692,11 @@ $("#btnCorte").onclick = async () => {
     const otroDia = v.movs.filter(x => !mismoDia(x.t, S.inv.t)).length;
     if (otroDia && !confirm(`${otroDia} movimiento(s) no son del ${fecha(S.inv.t)} (día del Reporte de Inventario). Solo cuentan los posteriores a la hora del inventario.\n\n¿Cargarlo de todas formas?`)) return;
     if (v.hasta <= S.inv.t && !confirm(`Todos los movimientos son anteriores al Reporte de Inventario (${hora(S.inv.t)}): no cambian nada. ¿Cargarlo igual?`)) return;
+    // Movimientos con hora posterior a la exportación del reporte: es imposible, así que alguna caja o equipo tiene la hora mal
+    if (v.futuros) {
+      const l = Object.entries(v.porUs).filter(([, o]) => o.fut).map(([u, o]) => `• ${u}: ${o.fut} movimiento(s), el último a las ${fechaHora(o.ult)}`).join("\n");
+      if (!confirm(`⚠ ${v.futuros} movimiento(s) tienen hora POSTERIOR a la exportación del reporte (${fechaHora(v.t)}).\n\n${l}\n\nEso indica que la caja o el equipo de ese usuario tiene la hora mal, y sus ventas se compararían contra la hora equivocada. Revisa la hora de esas cajas antes de continuar.\n\n¿Cargarlo de todas formas?`)) return;
+    }
   } else if (!validarPeriodo(v)) return;
   if (v.t <= S.inv.t) return toast(`Este reporte se generó a las ${hora(v.t)}, antes que el Reporte de Inventario (${hora(S.inv.t)}). Exporta uno nuevo al terminar de contar.`);
   if (S.cortes.some(c => Math.abs(c.t - v.t) < 1000)) return toast("Ese reporte ya está cargado");
@@ -1655,7 +1714,7 @@ function renderCortes() {
   if (!S.inv) { ul.innerHTML = `<li class="mut">Carga primero el Reporte de Inventario.</li>`; return; }
   const ini = `<li><div class="g"><div>${hora(S.inv.t)} · Inicio</div><small>Reporte de Inventario · ${fmt(S.inv.unidades)} und</small></div></li>`;
   ul.innerHTML = ini + (S.cortes.length ? S.cortes.map((c, i) => c.tipoRep === "mov"
-      ? `<li><div class="g"><div>${hora(c.t)} · Movimiento de Inventario</div><small>${c.n.toLocaleString("es-VE")} movimientos de ${hora(c.desde)} a ${hora(c.hasta)}${c.sinMatch.length ? ` · ${c.sinMatch.length} de productos que no estaban en el inventario` : ""}${c.anuladas ? ` · ${c.anuladas} anulados omitidos` : ""}${c.sinHora ? ` · ⚠ ${c.sinHora} sin hora` : ""}</small></div><button data-id="${c.id}">✕</button></li>`
+      ? `<li><div class="g"><div>${hora(c.t)} · Movimiento de Inventario</div><small>${c.n.toLocaleString("es-VE")} movimientos de ${hora(c.desde)} a ${hora(c.hasta)}${c.sinMatch.length ? ` · ${c.sinMatch.length} de productos que no estaban en el inventario` : ""}${c.anuladas ? ` · ${c.anuladas} anulados omitidos` : ""}${c.sinHora ? ` · ⚠ ${c.sinHora} sin hora` : ""}${c.futuros ? `<br><span style="color:var(--bad)">⚠ ${c.futuros} con hora posterior a la exportación del reporte: revisa la hora de las cajas</span>` : ""}${c.porUs ? `<details><summary>Hora del primer y último movimiento por usuario/caja</summary>${Object.entries(c.porUs).sort((a, b) => b[1].ult - a[1].ult).map(([u, o]) => `<div${o.fut ? ` style="color:var(--bad)"` : ""}>${esc(u)}: ${o.n.toLocaleString("es-VE")} mov. · ${hora(o.prim)} a ${hora(o.ult)}${mismoDia(o.ult, c.t) ? "" : " (" + fecha(o.ult) + ")"}${o.fut ? " ⚠" : ""}</div>`).join("")}</details>` : ""}</small></div><button data-id="${c.id}">✕</button></li>`
       : `<li><div class="g"><div>${hora(c.t)} · Items Facturados${i === S.cortes.length - 1 ? " (final)" : ""}</div><small>${fmt(c.vend)} und vendidas durante la toma${c.sinMatch.length ? ` · ${c.sinMatch.length} productos vendidos que no estaban en el inventario` : ""}</small></div><button data-id="${c.id}">✕</button></li>`).join("")
     : `<li class="mut">Aún no se ha cargado. Los resultados son preliminares (sin descontar ventas).</li>`);
   ul.querySelectorAll("button").forEach(b => b.onclick = async () => {
@@ -1819,6 +1878,10 @@ function renderEstado() {
   if (SRV && puede("equipo") && SY.st.equipo && SY.st.equipo.length) {
     const eq = SY.st.equipo, lect = eq.reduce((a, x) => a + (x.lect || 0), 0), nom = [...new Set(eq.map(x => x.nombre))];
     e.innerHTML += `<br><small>☁ Resultado <b>consolidado</b> de ${eq.length} teléfono${eq.length === 1 ? "" : "s"} · ${lect.toLocaleString("es-VE")} lecturas · ${esc(nom.join(", "))}</small>`;
+    // Cada teléfono: lecturas, última subida y hora del teléfono
+    e.innerHTML += `<details style="margin-top:4px"><summary><small>Sincronización por teléfono</small></summary>${[...eq].sort((a, b) => (b.act || 0) - (a.act || 0)).map(x => {
+      const viejo = !c && ahora() - (x.act || 0) > 5 * 60e3, mal = x.reloj != null && Math.abs(x.reloj) > RELOJ_AVISO;
+      return `<div style="font-size:12px${viejo ? ";color:var(--warn)" : ""}">${esc(x.nombre)} ${codTel(x.device)} · ${(x.lect || 0).toLocaleString("es-VE")} lecturas · última subida ${fechaHora(x.act)}${viejo ? " ⚠" : ""}${mal ? ` · <span style="color:var(--bad)">hora ${relojTxt(x.reloj)}</span>` : ""}</div>`; }).join("")}</details>`;
   }
   $("#btnCerrarToma").textContent = c ? "🔓 Reabrir toma (requiere contraseña)" : "🔒 Cerrar toma (requiere contraseña)";
   $("#btnCerrarToma").className = "btn block " + (c ? "sec" : "danger");
@@ -1837,23 +1900,51 @@ async function cerrarOReabrir() {
   if (!S.inv) return toast("Primero carga el Reporte de Inventario");
   if (!cerrada()) {
     if (!S.cortes.length && !confirm("Aún no se cargó el Movimiento de Inventario: los resultados quedarían preliminares.\n\n¿Cerrar la toma de todas formas?")) return;
+    if (SRV && !(await listoParaCerrar())) return;
     const ok = await pedirClave("Cerrar la toma", `Toma de <b>${esc(TOMA.sede)}</b> del ${fechaISO(TOMA.fecha)} · ${CN().log.length.toLocaleString("es-VE")} lecturas.<br><br>Al cerrarla ya <b>no se podrá contar, corregir, quitar productos ni cargar reportes</b>. Solo se podrá reabrir con contraseña.<br>Autoriza un usuario con permiso para cerrar tomas.`, "🔒 Cerrar toma", "cerrar");
     if (!ok) return;
     cerrarCamara(); saveCount(true);
-    S.meta.cerrada = {t: Date.now(), usuario: USER.nombre, autorizo};
-    (S.meta.historial = S.meta.historial || []).push({accion: "Cerrada", t: Date.now(), usuario: USER.nombre, autorizo});
+    S.meta.cerrada = {t: ahora(), usuario: USER.nombre, autorizo};
+    (S.meta.historial = S.meta.historial || []).push({accion: "Cerrada", t: ahora(), usuario: USER.nombre, autorizo});
     toast("🔒 Toma cerrada");
   } else {
     const ok = await pedirClave("Reabrir la toma", `Al reabrir la toma se podrá volver a contar y modificar. Quedará registrado quién la reabrió.<br>Autoriza un usuario con permiso para reabrir tomas.`, "🔓 Reabrir", "cerrar");
     if (!ok) return;
     S.meta.cerrada = null;
-    (S.meta.historial = S.meta.historial || []).push({accion: "Reabierta", t: Date.now(), usuario: USER.nombre, autorizo});
+    (S.meta.historial = S.meta.historial || []).push({accion: "Reabierta", t: ahora(), usuario: USER.nombre, autorizo});
     toast("🔓 Toma reabierta");
   }
   if (SRV) { SY.st.grant = SY.grant || null; SY.st.bloq = false; }
   await DB.set("meta", S.meta); tocarToma(); renderTodo();
 }
 $("#btnCerrarToma").onclick = cerrarOReabrir;
+// Sube lo pendiente de este teléfono y espera (máx. ms) a que termine
+async function sincronizarYa(ms = 15000) {
+  const fin = Date.now() + ms, espera = x => new Promise(r => setTimeout(r, x));
+  while (SY.corriendo && Date.now() < fin) await espera(300);
+  await Promise.race([sincronizar(), espera(Math.max(1000, fin - Date.now()))]);
+  while (SY.corriendo && Date.now() < fin) await espera(300);
+}
+/* Cerrar solo con todo sincronizado:
+   - este teléfono no puede tener lecturas sin subir (si las tiene, no se cierra);
+   - los teléfonos del equipo que no sincronizan hace más de 5 min podrían tener lecturas sin subir: se pide confirmación. */
+async function listoParaCerrar() {
+  const b = $("#btnCerrarToma"), txt = b.textContent; b.disabled = true; b.textContent = "Sincronizando…";
+  try { await saveCount(true); await sincronizarYa(); } catch (e) {} finally { b.disabled = false; b.textContent = txt; }
+  if (SY.st.pend.cnt || SY.st.pend.crear) {
+    alert(`Este teléfono tiene lecturas que aún no se subieron al servidor${SY.err === "offline" ? " (sin señal)" : SY.err ? ` (${SY.err === "sesion" ? "la sesión venció: entra de nuevo" : SY.err})` : ""}.\n\nNo se puede cerrar la toma hasta subirlas: conéctate a internet y vuelve a intentar.`);
+    return false;
+  }
+  if (!puede("equipo")) return true;
+  const mio = SY.device, eq = (SY.st.equipo || []).filter(x => x.device !== mio);
+  const viejos = eq.filter(x => ahora() - (x.act || 0) > 5 * 60e3), malHora = eq.filter(x => x.reloj != null && Math.abs(x.reloj) > RELOJ_AVISO);
+  if (!viejos.length && !malHora.length) return true;
+  return confirm((viejos.length ? `⚠ ${viejos.length} teléfono(s) no sincronizan hace más de 5 minutos y podrían tener lecturas sin subir:\n` +
+      viejos.map(x => `• ${x.nombre} (${codTel(x.device)}): ${(x.lect || 0).toLocaleString("es-VE")} lecturas, última subida ${fechaHora(x.act)}`).join("\n") +
+      "\n\nPide a esas personas que abran la app con señal hasta que muestre ☁ con la hora (sin «Pendiente»).\n\n" : "") +
+    (malHora.length ? `ℹ Teléfonos con la hora desfasada (la app ya corrigió la hora de sus lecturas): ${malHora.map(x => `${x.nombre} (${relojTxt(x.reloj)})`).join(", ")}.\n\n` : "") +
+    "¿Cerrar la toma de todas formas?");
+}
 function renderTodo() { renderProceso(); renderScan(); if (!$("#tab-cierre").hidden) renderCierre(); }
 // Asignar zona (depósito / piso) a las lecturas sin zona de cada teléfono
 function renderZonas() {
@@ -2566,9 +2657,10 @@ function pintarRecuento() {
 function guardarRecuento(k) {
   const a = AUD(), inp = $(`#audList input[data-k="${CSS.escape(k)}"]`), txt = inp ? inp.value.trim() : "";
   if (txt === "" || parseNum(txt) < 0) return toast("Escribe la cantidad recontada");
+  if (!relojOk()) return;
   const antes = recuentoPropio(k);
-  (S.cnt.recuento = S.cnt.recuento || {})[k] = {q: parseNum(txt), t: Date.now(), us: USER ? USER.u : "", nombre: USER ? USER.nombre : (S.meta.resp || ""), aud: a.id};
-  (S.cnt.recLog = S.cnt.recLog || []).push({k, q: r3(parseNum(txt) - antes), t: Date.now(), aud: a.id, o: "recuento escrito"}); S.cnt.audUlt = k;
+  (S.cnt.recuento = S.cnt.recuento || {})[k] = {q: parseNum(txt), t: ahora(), us: USER ? USER.u : "", nombre: USER ? USER.nombre : (S.meta.resp || ""), aud: a.id};
+  (S.cnt.recLog = S.cnt.recLog || []).push({k, q: r3(parseNum(txt) - antes), t: ahora(), ...(offReloj() ? {tl: Date.now()} : {}), aud: a.id, o: "recuento escrito"}); S.cnt.audUlt = k;
   CNCACHE = null; saveCount(); feedback(true); pintarRecuento(); renderAuditoria();
   const sig = $("#audList input[data-k]"); if (sig) setTimeout(() => sig.focus(), 60);
 }
@@ -2599,11 +2691,12 @@ function procesarAuditoria(v, origen) {
   sumarRecuento(k, qty(), origen);
 }
 function sumarRecuento(k, q, origen, fijar) {
+  if (!relojOk()) return;
   const a = AUD(), c = S.cnt, base = recuentoPropio(k), prev = (c.recuento || {})[k];
   const nuevo = fijar ? r3(q) : r3(base + q);
-  (c.recuento = c.recuento || {})[k] = {q: nuevo, t: Date.now(), us: USER ? USER.u : "", nombre: USER ? USER.nombre : (S.meta.resp || ""), aud: a.id,
+  (c.recuento = c.recuento || {})[k] = {q: nuevo, t: ahora(), us: USER ? USER.u : "", nombre: USER ? USER.nombre : (S.meta.resp || ""), aud: a.id,
     n: (prev && prev.aud === a.id ? prev.n || 0 : 0) + 1};
-  (c.recLog = c.recLog || []).push({k, q: r3(nuevo - base), t: Date.now(), aud: a.id, o: origen || ""});
+  (c.recLog = c.recLog || []).push({k, q: r3(nuevo - base), t: ahora(), ...(offReloj() ? {tl: Date.now()} : {}), aud: a.id, o: origen || ""});
   if (c.recLog.length > 3000) c.recLog = c.recLog.slice(-3000);
   c.audUlt = k; CNCACHE = null; saveCount(); feedback(true);
   if (!modoManual() && !$("#qLock").checked) $("#qty").value = 1;
@@ -2614,7 +2707,7 @@ function deshacerAud() {
   let i = l.length - 1; while (i >= 0 && l[i].aud !== a.id) i--;
   if (i < 0) return toast("Nada que deshacer");
   const x = l.splice(i, 1)[0], r = c.recuento[x.k];
-  if (r) { const q = r3(r.q - x.q); if (!l.some(y => y.aud === a.id && y.k === x.k) && q === 0) delete c.recuento[x.k]; else { r.q = q; r.t = Date.now(); r.n = Math.max(0, (r.n || 1) - 1); } }
+  if (r) { const q = r3(r.q - x.q); if (!l.some(y => y.aud === a.id && y.k === x.k) && q === 0) delete c.recuento[x.k]; else { r.q = q; r.t = ahora(); r.n = Math.max(0, (r.n || 1) - 1); } }
   CNCACHE = null; saveCount(); renderScan(); toast("Lectura de auditoría deshecha");
 }
 // Pinta Escanear en modo auditoría; devuelve true si el modo está activo
@@ -3062,10 +3155,12 @@ async function api(ruta, opt = {}) {
     try { body = await new Response(new Blob([body]).stream().pipeThrough(new CompressionStream("gzip"))).blob(); h["Content-Encoding"] = "gzip"; } catch (e) {}
   }
   const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), opt.timeout || 45000);
-  let r;
+  let r; const ta = Date.now();
   try { r = await fetch(API + ruta, {method: opt.method || "GET", headers: h, body, signal: ctl.signal, cache: "no-store"}); }
   catch (e) { const err = new Error("Sin conexión con el servidor"); err.red = true; throw err; }
   finally { clearTimeout(to); }
+  const tb = Date.now(), ts = +r.headers.get("X-Srv-T");
+  if (ts && tb - ta < (opt.body ? 1500 : 5000)) medirReloj(ts - (ta + tb) / 2);   // ida y vuelta corta = medición confiable
   const data = await r.json().catch(() => ({}));
   if (!r.ok) { const err = new Error(data.error || "Error del servidor (" + r.status + ")"); err.status = r.status; err.data = data; err.red = r.status >= 502 && r.status <= 504; throw err; }
   return data;
@@ -3164,7 +3259,7 @@ async function sincronizar() {
       st.grant = null; hecho("meta", v); }
     if (st.pend.cnt && !st.bloq && !S.cnt.log.length && !Object.keys(S.cnt.recuento || {}).length && !Object.keys(S.cnt.alias || {}).length && !st.cntSubido) delete st.pend.cnt;   // nada contado ni recontado aún: no se sube
     if (st.pend.cnt && !st.bloq) { const v = st.pend.cnt;
-      try { await api(ruta + "/conteo", {method: "PUT", body: {device: SY.device, cnt: S.cnt}, timeout: 120000}); hecho("cnt", v); st.cntSubido = Date.now(); }
+      try { await api(ruta + "/conteo", {method: "PUT", body: {device: SY.device, cnt: S.cnt, reloj: RELOJ ? RELOJ.off : null}, timeout: 120000}); hecho("cnt", v); st.cntSubido = Date.now(); }
       catch (e) { if (e.status !== 423) throw e; st.bloq = true; toast("🔒 " + e.message); } }
     if (!misma()) return;
     // 2) Bajar lo nuevo
@@ -3191,7 +3286,7 @@ async function sincronizar() {
       for (const k of Object.keys(EQUIPO)) if (!vivos.has(k)) { delete EQUIPO[k]; ec = true; }
       for (const d of r.data) { EQUIPO[d.u + "|" + d.device] = d.cnt; ec = true; }
       st.eqSince = r.keys.reduce((a, k) => Math.max(a, k.act || 0), st.eqSince || 0);
-      st.equipo = r.keys.map(k => ({u: k.u, nombre: k.nombre, lect: k.lect, prod: k.prod, act: k.act}));
+      st.equipo = r.keys.map(k => ({u: k.u, nombre: k.nombre, device: k.device, lect: k.lect, prod: k.prod, act: k.act, reloj: k.reloj}));
       if (ec) { SY.eqVer++; await DB.set("equipo", EQUIPO); aplicarAlias(); cambio = true; }
     }
     st.ult = Date.now(); SY.err = "";

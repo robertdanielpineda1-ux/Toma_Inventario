@@ -123,7 +123,7 @@ select#nSede{width:100%}
     </div>
     <div class="card">
       <h2>Quién está contando</h2>
-      <div class="tw" style="max-height:none"><table><thead><tr><th>Persona</th><th class="hide-m">Teléfono</th><th class="n">Lecturas</th><th class="n">Productos</th><th class="n">Unidades</th><th>Última subida</th><th></th></tr></thead><tbody id="dUsr"></tbody></table></div>
+      <div class="tw" style="max-height:none"><table><thead><tr><th>Persona</th><th class="hide-m">Teléfono</th><th class="n">Lecturas</th><th class="n">Productos</th><th class="n">Unidades</th><th>Última subida</th><th>Hora del teléfono</th><th></th></tr></thead><tbody id="dUsr"></tbody></table></div>
     </div>
     <div class="card">
       <div class="row" style="justify-content:space-between;align-items:center"><h2 style="margin:0">Productos (consolidado)</h2><input id="dBuscar" placeholder="🔎 Buscar producto o código" style="min-width:260px"></div>
@@ -202,6 +202,11 @@ const fmt = n => n == null || n === "" || Number.isNaN(n) ? "—" : r3(n).toLoca
 const usd = n => n == null ? "—" : "$ " + r3(n).toLocaleString("es-VE", {minimumFractionDigits: 2, maximumFractionDigits: 2});
 const fh = t => t ? new Date(t).toLocaleString("es-VE", {day: "2-digit", month: "2-digit", year: "numeric", hour: "2-digit", minute: "2-digit"}) : "—";
 const fISO = f => { const m = String(f || "").match(/^(\d{4})-(\d{2})-(\d{2})$/); return m ? `${m[3]}/${m[2]}/${m[1]}` : f; };
+// Diferencia de hora del teléfono con el servidor (ms, servidor − teléfono)
+const relojTel = ms => { if (ms == null) return `<span class="mut">—</span>`; const a = Math.abs(ms), m = Math.round(a / 60e3);
+  if (a <= 2 * 60e3) return `<span style="color:var(--ok)">✓ correcta</span>`;
+  const txt = (m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`) + (ms > 0 ? " atrasada" : " adelantada");
+  return `<span style="color:var(--${a > 10 * 60e3 ? "bad" : "warn"})" title="La app corrige la hora de sus lecturas con la del servidor">⚠ ${txt}</span>`; };
 const hace = t => { if (!t) return "—"; const s = (Date.now() - t) / 1000; return s < 60 ? "hace segundos" : s < 3600 ? `hace ${Math.round(s / 60)} min` : s < 86400 ? `hace ${Math.round(s / 3600)} h` : fh(t); };
 let tt; function toast(m) { const t = $("#toast"); t.textContent = m; t.classList.add("show"); clearTimeout(tt); tt = setTimeout(() => t.classList.remove("show"), 3800); }
 const SEDES = ["Consumed · San Carlos", "Boulevar Cantón · San Carlos", "Farmatown · Tinaco", "Farmatown 2 · Tinaco", "Premium Guacara · Guacara", "Premium Campeón · Guacara",
@@ -390,9 +395,9 @@ async function cargarToma(silencioso) {
     : D.corte && D.corte.conExist ? "Diferencias estimadas con el Items Facturados (formato anterior): el teórico va de la existencia final a la inicial. Para el cálculo exacto por hora de lectura, carga el Movimiento de Inventario en la app."
     : "⚠ Diferencias <b>preliminares</b> contra el Reporte de Inventario inicial: aún no se cargó el Movimiento de Inventario, así que lo vendido durante la toma aparece como faltante.";
   $("#dUsr").innerHTML = D.usuarios.length ? D.usuarios.sort((a, b) => b.act - a.act).map(u => `<tr><td><b>${esc(u.nombre)}</b> <span class="mut">${esc(u.u)}</span></td>
-      <td class="hide-m mut">#${esc(u.device.replace(/[^a-z0-9]/gi, "").slice(0, 4).toUpperCase())}</td><td class="n">${fmt(u.lect)}</td><td class="n">${fmt(u.prod)}</td><td class="n">${fmt(u.unidades)}</td><td>${hace(u.act)}</td>
+      <td class="hide-m mut">#${esc(u.device.replace(/[^a-z0-9]/gi, "").slice(0, 4).toUpperCase())}</td><td class="n">${fmt(u.lect)}</td><td class="n">${fmt(u.prod)}</td><td class="n">${fmt(u.unidades)}</td><td>${hace(u.act)}</td><td>${relojTel(u.reloj)}</td>
       <td>${puede("cerrar") ? `<button class="btn danger sm" data-u="${esc(u.u)}" data-d="${esc(u.device)}" title="Descartar este conteo">✕</button>` : ""}</td></tr>`).join("")
-    : `<tr><td colspan="7" class="mut">Nadie ha subido conteos todavía. Los teléfonos suben su conteo solos cuando tienen conexión.</td></tr>`;
+    : `<tr><td colspan="8" class="mut">Nadie ha subido conteos todavía. Los teléfonos suben su conteo solos cuando tienen conexión.</td></tr>`;
   $("#dUsr").querySelectorAll("button[data-u]").forEach(b => b.onclick = async () => {
     if (!confirm(`¿Descartar el conteo de ${b.dataset.u} (teléfono ${b.dataset.d.slice(0, 8)})? Si ese teléfono sigue con datos, lo volverá a subir al sincronizar.`)) return;
     try { await api(`tomas/${encodeURIComponent(TOMA_ID)}/conteos/${encodeURIComponent(b.dataset.u)}/${encodeURIComponent(b.dataset.d)}`, {method: "DELETE"}); cargarToma(); } catch (e) { toast(e.message); } });
@@ -463,7 +468,12 @@ function pintarTabla() {
 $("#dRefresh").onclick = () => cargarToma();
 $("#dCerrar").onclick = async () => {
   const c = D.toma.meta.cerrada;
-  if (!confirm(c ? "¿Reabrir la toma? Los teléfonos podrán volver a contar." : "¿Cerrar la toma? Los teléfonos ya no podrán contar ni subir lecturas nuevas.")) return;
+  // Antes de cerrar: teléfonos que no han subido su conteo en los últimos 5 minutos (pueden tener lecturas sin subir)
+  const viejos = c ? [] : D.usuarios.filter(u => Date.now() - u.act > 5 * 60e3);
+  const aviso = viejos.length ? `\n\n⚠ ${viejos.length} teléfono(s) no sincronizan hace más de 5 minutos y podrían tener lecturas sin subir:\n` +
+    viejos.map(u => `• ${u.nombre} (#${u.device.replace(/[^a-z0-9]/gi, "").slice(0, 4).toUpperCase()}): ${fmt(u.lect)} lecturas, última subida ${hace(u.act)}`).join("\n") +
+    "\n\nConfirma con esas personas que abrieron la app con señal y que no les queda nada pendiente." : "";
+  if (!confirm(c ? "¿Reabrir la toma? Los teléfonos podrán volver a contar." : "¿Cerrar la toma? Los teléfonos ya no podrán contar ni subir lecturas nuevas." + aviso)) return;
   try { await api(`tomas/${encodeURIComponent(TOMA_ID)}/${c ? "reabrir" : "cerrar"}`, {method: "POST"}); toast(c ? "Toma reabierta" : "Toma cerrada"); cargarToma(); } catch (e) { toast(e.message); }
 };
 $("#dBorrar").onclick = async () => {
@@ -482,8 +492,8 @@ $("#dExcel").onclick = async () => {
   const X = window.XLSX, wb = X.utils.book_new(), ws = X.utils.aoa_to_sheet([head, ...filas], {cellDates: true});
   ws["!cols"] = head.map((h, i) => ({wch: i === 2 ? 46 : Math.max(11, h.length + 2)}));
   X.utils.book_append_sheet(wb, ws, "Consolidado");
-  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([["Persona", "Usuario", "Teléfono", "Lecturas", "Productos", "Unidades", "Última subida"],
-    ...D.usuarios.map(u => [u.nombre, u.u, u.device, u.lect, u.prod, u.unidades, new Date(u.act)])], {cellDates: true}), "Personas");
+  X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet([["Persona", "Usuario", "Teléfono", "Lecturas", "Productos", "Unidades", "Última subida", "Hora del teléfono (min de diferencia con el servidor)"],
+    ...D.usuarios.map(u => [u.nombre, u.u, u.device, u.lect, u.prod, u.unidades, new Date(u.act), u.reloj == null ? "" : Math.round(-u.reloj / 6e3) / 10])], {cellDates: true}), "Personas");
   const t = D.toma, d = new Date(), p = n => String(n).padStart(2, "0");
   X.writeFile(wb, `Consolidado_${t.sede.split("·")[0].trim().replace(/[^\w]+/g, "_")}_${t.fecha}_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}.xlsx`);
 };

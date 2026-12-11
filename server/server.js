@@ -48,6 +48,8 @@ CREATE TABLE IF NOT EXISTS conteos (
 CREATE TABLE IF NOT EXISTS auditoria (id INTEGER PRIMARY KEY AUTOINCREMENT, t INTEGER, u TEXT, accion TEXT, detalle TEXT);
 CREATE TABLE IF NOT EXISTS sedes (nombre TEXT PRIMARY KEY, claves TEXT, activa INTEGER NOT NULL DEFAULT 1, orden INTEGER, creado INTEGER);
 `);
+// Diferencia de hora de cada teléfono con el servidor (ms, servidor − teléfono), la informa el teléfono al subir su conteo
+if (!db.prepare("PRAGMA table_info(conteos)").all().some(c => c.name === "reloj")) db.exec("ALTER TABLE conteos ADD COLUMN reloj REAL");
 // Catálogo inicial de sedes (claves = palabras que identifican la sede en los reportes de Plade)
 const SEDES_INICIALES = [
   ["Consumed · San Carlos", ["consumed"]], ["Boulevar Cantón · San Carlos", ["boulevar", "canton"]],
@@ -126,7 +128,7 @@ app.use(compression());
 app.use(express.json({ limit: process.env.BODY_LIMIT || "80mb" }));   // acepta cuerpos gzip (Content-Encoding)
 const api = express.Router();
 app.use("/api", api);
-api.use((req, res, next) => { res.set("Cache-Control", "no-store"); next(); });
+api.use((req, res, next) => { res.set("Cache-Control", "no-store"); res.set("X-Srv-T", String(now())); next(); });   // X-Srv-T: los teléfonos corrigen su hora con ella
 
 function auth(req, res, next) {
   const o = verificar(String(req.get("authorization") || "").replace(/^Bearer\s+/i, ""));
@@ -418,10 +420,10 @@ api.put("/tomas/:id/conteo", auth, (req, res) => {
     const tc = metaDe(t).cerrada.t || 0;
     if (cnt.log.some(l => l.t > tc)) return res.status(423).json({ error: "La toma está cerrada en el servidor: tus lecturas nuevas no se pueden subir. Pide que la reabran.", toma: tomaPublica(req, t) });
   }
-  const vals = Object.values(cnt.conteo).map(Number).filter(n => n);
-  db.prepare(`INSERT INTO conteos (toma, u, device, data, lect, prod, unidades, act) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT (toma, u, device) DO UPDATE SET data = excluded.data, lect = excluded.lect, prod = excluded.prod, unidades = excluded.unidades, act = excluded.act`)
-    .run(t.id, req.user.u, device, JSON.stringify(cnt), cnt.log.length, vals.length, r3(vals.reduce((a, b) => a + b, 0)), now());
+  const vals = Object.values(cnt.conteo).map(Number).filter(n => n), reloj = Number.isFinite(+req.body.reloj) && req.body.reloj !== null ? Math.round(+req.body.reloj) : null;
+  db.prepare(`INSERT INTO conteos (toma, u, device, data, lect, prod, unidades, act, reloj) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+              ON CONFLICT (toma, u, device) DO UPDATE SET data = excluded.data, lect = excluded.lect, prod = excluded.prod, unidades = excluded.unidades, act = excluded.act, reloj = COALESCE(excluded.reloj, conteos.reloj)`)
+    .run(t.id, req.user.u, device, JSON.stringify(cnt), cnt.log.length, vals.length, r3(vals.reduce((a, b) => a + b, 0)), now(), reloj);
   if (!prev) audit(req.user.u, "empezó a contar", t.id);
   res.json({ ok: true, act: now(), toma: tomaPublica(req, t) });
 });
@@ -429,7 +431,7 @@ api.put("/tomas/:id/conteo", auth, (req, res) => {
 api.get("/tomas/:id/conteos", auth, need("equipo"), (req, res) => {
   const t = getToma(req, res); if (!t) return;
   const since = +req.query.since || 0;
-  const keys = db.prepare("SELECT c.u, c.device, c.lect, c.prod, c.unidades, c.act, COALESCE(us.nombre, c.u) nombre FROM conteos c LEFT JOIN users us ON us.u = c.u WHERE c.toma = ? ORDER BY c.act").all(t.id);
+  const keys = db.prepare("SELECT c.u, c.device, c.lect, c.prod, c.unidades, c.act, c.reloj, COALESCE(us.nombre, c.u) nombre FROM conteos c LEFT JOIN users us ON us.u = c.u WHERE c.toma = ? ORDER BY c.act").all(t.id);
   const data = db.prepare("SELECT u, device, data FROM conteos WHERE toma = ? AND act > ?").all(t.id, since).map(r => ({ u: r.u, device: r.device, cnt: J(r.data) }));
   res.json({ keys, data });
 });
@@ -451,7 +453,7 @@ api.get("/tomas/:id/consolidado", auth, need("equipo"), (req, res) => {
     for (const c of cortes) if (c.tipoRep === "mov") { cubre = Math.max(cubre, c.t || 0);
       for (const m of c.movs || []) { if (!m.k) continue; const id = [m.cod, m.bc, m.t, m.q, m.saldo, m.us].join("|"); if (vistos.has(id)) continue; vistos.add(id); (movs[m.k] = movs[m.k] || []).push(m); } }
     for (const k in movs) movs[k].sort((a, b) => a.t - b.t); }
-  const filas = db.prepare("SELECT c.u, c.device, c.data, c.lect, c.prod, c.unidades, c.act, COALESCE(us.nombre, c.u) nombre FROM conteos c LEFT JOIN users us ON us.u = c.u WHERE c.toma = ?").all(t.id);
+  const filas = db.prepare("SELECT c.u, c.device, c.data, c.lect, c.prod, c.unidades, c.act, c.reloj, COALESCE(us.nombre, c.u) nombre FROM conteos c LEFT JOIN users us ON us.u = c.u WHERE c.toma = ?").all(t.id);
   const contado = {}, por = {}, raw = {}, t1 = {}, t2 = {};
   // Zonas: cada lectura es del depósito o del piso de venta (la suya, o la asignada a su teléfono)
   const zonasDev = metaDe(t).zonas || {}, Z = {}; let tFinPiso = 0;
@@ -463,7 +465,8 @@ api.get("/tomas/:id/consolidado", auth, need("equipo"), (req, res) => {
     for (const l of cnt.log) { if (!(l.k in t1) || l.t < t1[l.k]) t1[l.k] = l.t; if (!(l.k in t2) || l.t > t2[l.k]) t2[l.k] = l.t;
       const z = l.z || zonasDev[f.u + "|" + f.device] || "nul", o = (Z[l.k] = Z[l.k] || {}), g = o[z] || (o[z] = { q: 0, t1: l.t, t2: l.t });
       g.q = r3(g.q + (Number(l.q) || 0)); g.t1 = Math.min(g.t1, l.t); g.t2 = Math.max(g.t2, l.t); if (z === "piso") tFinPiso = Math.max(tFinPiso, l.t); }
-    return { u: f.u, nombre: f.nombre, device: f.device, lect: f.lect, prod: f.prod, unidades: f.unidades, act: f.act }; });
+    const ultLect = cnt.log.reduce((a, l) => Math.max(a, l.t || 0), 0) || null;
+    return { u: f.u, nombre: f.nombre, device: f.device, lect: f.lect, prod: f.prod, unidades: f.unidades, act: f.act, reloj: f.reloj, ultLect }; });
   const out = [];
   for (const k of new Set([...Object.keys(items), ...Object.keys(contado)])) {
     const it = items[k], fue = k in contado;
